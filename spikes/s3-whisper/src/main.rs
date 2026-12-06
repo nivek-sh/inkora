@@ -125,7 +125,11 @@ fn main() -> Result<()> {
         "s3-{}-{}{}",
         report.model.trim_end_matches(".bin"),
         report.gpu_feature,
-        if report.prompt.is_some() { "-prompt" } else { "" }
+        if report.prompt.is_some() {
+            "-prompt"
+        } else {
+            ""
+        }
     );
     std::fs::write(
         out_dir.join(format!("{stem}.segments.json")),
