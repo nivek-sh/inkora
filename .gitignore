@@ -18,3 +18,7 @@
 .DS_Store
 Thumbs.db
 /spikes/*/obs-build/
+
+# Runtime config that libobs writes to the working directory
+/rtmp-services/
+/win-capture/
