@@ -1,0 +1,19 @@
+/target
+**/*.rs.bk
+
+# Native runtimes and models fetched by scripts (never committed)
+/vendor/
+/models/
+/obs-runtime/
+
+# Spike outputs
+/spikes/out/
+*.mkv
+*.mp4
+*.wav
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

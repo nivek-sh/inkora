@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/inkora-core",
+    "crates/inkora-app",
+    "spikes/s1-player",
+    "spikes/s2-capture",
+    "spikes/s3-whisper",
+]
+# The spikes link native libraries (libmpv, libobs, whisper.cpp) that need
+# extra setup. `cargo build` / `cargo test` without `-p` only touch the app.
+default-members = ["crates/inkora-core", "crates/inkora-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+inkora-core = { path = "crates/inkora-core" }
+
+# UI. gpui-kit pins a matching GPUI snapshot (gpui-pre) so GPUI and
+# gpui-component always agree. Move to zed-industries/gpui once it ships.
+gpui-kit = "=0.12.0"
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+# GPUI and media decoders are painfully slow unoptimized.
+opt-level = 2

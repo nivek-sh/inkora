@@ -1,0 +1,14 @@
+[package]
+name = "s1-player"
+description = "Spike S1: play a video with audio inside a GPUI window and seek precisely."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inkora-core.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

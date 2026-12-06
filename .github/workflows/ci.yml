@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: fmt, clippy, test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml selects the exact toolchain and components.
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # Spikes need native SDKs (libmpv, libobs, whisper.cpp) and are built locally.
+      - name: Clippy
+        run: cargo clippy -p inkora-core -p inkora-app --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test -p inkora-core -p inkora-app

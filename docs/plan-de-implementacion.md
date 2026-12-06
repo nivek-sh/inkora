@@ -1,0 +1,275 @@
+# Inkora: plan de implementación
+
+> Estado: borrador 1 · Plataforma inicial: Windows 11 · Lenguaje: Rust
+
+## 1. Qué construimos
+
+Inkora es una aplicación de escritorio que convierte una grabación de pantalla en material de estudio.
+
+1. **Entrada**: grabar pantalla o ventana con su audio desde Inkora, o importar un video existente.
+2. **Notas sincronizadas**: mientras se graba o reproduce, el usuario escribe notas en un panel tipo chat. Cada nota queda anclada a un instante del video.
+3. **Procesamiento**: transcripción local con Whisper. Detección de los momentos donde el locutor *muestra* algo que no *dice*. Análisis visual de esos fotogramas.
+4. **Salidas**: resumen, guía paso a paso con capturas, demo guiada navegable y un chat para preguntar sobre la sesión. Todo enlaza al instante exacto del video.
+5. **IA intercambiable**: modelos locales (Ollama, LM Studio, llama.cpp), API keys (OpenAI, Anthropic, Gemini, OpenRouter) y agentes con suscripción vía ACP o CLI.
+
+**Principio rector:** el tiempo del archivo (`t_ms`, milisegundos de media) es la clave común. Notas, segmentos de transcripción, fotogramas, pasos de la guía y citas del chat se referencian por `t_ms`. Así todo sigue enlazado al reabrir la sesión o al regenerar resultados con otro modelo.
+
+## 2. Stack tecnológico
+
+| Área | Elección | Notas |
+|---|---|---|
+| UI | **GPUI** vía **`gpui-kit` 0.12** (crates.io) | `gpui-kit` fija un snapshot de GPUI publicado como `gpui-pre` (0.3.15 = `zed@a36d485`) e incluye `gpui-component`, así ambos siempre coinciden. Destino: el repo oficial [`zed-industries/gpui`](https://github.com/zed-industries/gpui), anunciado en nov. 2026 pero aún sin código ni releases (dic. 2026). Migrar cuando publique su primer release. |
+| Captura | **libobs** vía FFI | Evaluar los crates `libobs-rs`/`libobs-wrapper`. Si no convencen, bindings propios con `bindgen` sobre una versión fija de OBS. |
+| Media (importar, extraer) | **FFmpeg** | Binario empaquetado e invocado como subproceso para probe, extracción de audio, fotogramas, detección de escena y clips. Más adelante, `ffmpeg-next` si hace falta en proceso. |
+| Reproductor | **Por decidir en el spike S1** | A: `libmpv` con render por software hacia una imagen GPUI. B: decodificación FFmpeg propia + audio con `cpal`. |
+| Transcripción | **whisper.cpp** vía `whisper-rs` | Features `cuda` / `vulkan`. VAD activado. Timestamps por palabra. Modelos descargados en el primer uso con checksum. |
+| OCR | **Windows.Media.Ocr** (crate `windows`) | Local, gratis, suficiente para texto de UI y terminal. |
+| Similitud de imagen | `image` + `image_hasher` | Hash perceptual para descartar fotogramas repetidos. |
+| Persistencia | **SQLite** (`rusqlite` + migraciones) + FTS5 | Una base global y una carpeta por sesión. |
+| Async / jobs | `tokio` | Pipeline en segundo plano con progreso hacia la UI. |
+| IA (HTTP) | `reqwest` + `serde` + `schemars` | Salidas estructuradas con JSON Schema, validación y reintento. |
+| IA (agentes) | `agent-client-protocol` (ACP) | Para Claude Code, Codex o Gemini CLI mediante sus adaptadores ACP. CLI headless como respaldo. |
+| Secretos | `keyring` | API keys en el Administrador de credenciales de Windows, nunca en SQLite. |
+| Logs | `tracing` + archivo rotativo | |
+| Empaquetado | `cargo-packager` o WiX (MSI) | Incluye DLLs y plugins de OBS, FFmpeg y runtime. |
+
+## 3. Arquitectura
+
+```
+┌──────────────────────────── inkora-app (GPUI) ────────────────────────────┐
+│ Inicio · Grabación (preview + notas) · Sesión (player, timeline, notas,   │
+│ transcripción, resumen, guía, demo, chat) · Ajustes (proveedores, modelos)│
+└───────┬──────────────┬──────────────────┬───────────────────┬─────────────┘
+        │              │                  │                   │
+  inkora-capture  inkora-media      inkora-pipeline      inkora-ai
+  (libobs)        (ffmpeg, player)  (jobs, caché)        (proveedores)
+        │              │             │    │    │              │
+        │              │   inkora-transcribe  inkora-vision   │
+        │              │   (whisper)          (frames, OCR)   │
+        └──────────────┴──────────┬───────────────────────────┘
+                          inkora-store (SQLite + archivos)
+                          inkora-core  (tipos de dominio)
+```
+
+### Workspace de Cargo
+
+```
+inkora/
+├─ Cargo.toml                 # workspace, versiones compartidas
+├─ rust-toolchain.toml        # Rust estable fijado, target x86_64-pc-windows-msvc
+├─ crates/
+│  ├─ inkora-app/             # binario GPUI: vistas, estado de UI, atajos
+│  ├─ inkora-core/            # Session, Note, Segment, Frame, Moment, Step, t_ms
+│  ├─ inkora-store/           # SQLite, migraciones, layout de carpetas
+│  ├─ inkora-media/           # ffprobe, extracción, fotogramas, escenas, player
+│  ├─ inkora-capture/         # wrapper seguro de libobs (feature "capture")
+│  ├─ inkora-transcribe/      # whisper-rs, gestión de modelos
+│  ├─ inkora-vision/          # selección de fotogramas, phash, OCR, recortes
+│  ├─ inkora-ai/              # trait Provider + adaptadores
+│  ├─ inkora-pipeline/        # grafo de etapas, reanudación, caché
+│  └─ inkora-export/          # Markdown, HTML autocontenido, PDF (más tarde)
+├─ prompts/                   # plantillas versionadas (resumen, momentos, pasos…)
+├─ xtask/                     # descarga de deps (OBS, FFmpeg, modelos), empaquetado
+├─ tests/fixtures/            # videos cortos generados con ffmpeg
+└─ docs/
+```
+
+La regla de dependencias: `inkora-core` no depende de nada del proyecto. La UI solo habla con `pipeline`, `store`, `capture` y `media`. Los proveedores de IA no conocen la UI.
+
+### Carpeta de una sesión
+
+```
+%APPDATA%\Inkora\sessions\<uuid>\
+├─ media.mkv / media.mp4      # original importado (o referencia) o grabación
+├─ audio.wav                  # 16 kHz mono para Whisper (por pista si hay varias)
+├─ frames\<t_ms>.jpg          # fotogramas candidatos y seleccionados
+├─ crops\                     # recortes y anotaciones para la guía
+└─ exports\
+```
+
+Al importar, el usuario elige entre **copiar** el archivo o **referenciarlo** (por defecto referenciar si pesa más de cierto umbral, guardando hash y tamaño para detectar cambios).
+
+## 4. Modelo de datos (SQLite)
+
+| Tabla | Campos clave |
+|---|---|
+| `sessions` | id, title, source (`recorded`/`imported`), media_path, duration_ms, created_at, status |
+| `media_tracks` | session_id, index, kind (video/audio), label (`mic`, `app`, `mix`), codec |
+| `notes` | id, session_id, t_ms, text, kind (`note`, `marker`, `question`), origin (`live`, `review`) |
+| `transcript_segments` | session_id, start_ms, end_ms, text, speaker?, track, confidence |
+| `transcript_words` | segment_id, start_ms, end_ms, word, prob |
+| `frames` | id, session_id, t_ms, path, phash, scene_score, reason (`scene`, `note`, `cue`, `moment`), ocr_text |
+| `moments` | id, session_id, start_ms, end_ms, cue_text, question, source (`transcript`, `note`, `visual`) |
+| `steps` | id, session_id, moment_id, order, title, action, commands_json, ui_targets_json, frame_ids |
+| `artifacts` | session_id, kind (`summary`, `guide`, `demo`, `chapters`), content_json, provider, model, prompt_version, input_hash, created_at |
+| `chat_messages` | session_id, role, content, citations_json (lista de `t_ms`), provider |
+| `jobs` | session_id, stage, status, progress, error, input_hash, started_at, finished_at |
+| `providers` | id, kind, name, base_url, model, capabilities_json (la key va a `keyring`) |
+
+FTS5 sobre transcripción, notas y OCR para búsqueda dentro de la sesión y entre sesiones.
+
+## 5. Pipeline de procesamiento
+
+Cada etapa guarda su resultado con un `input_hash` (entradas + modelo + versión de prompt). Si nada cambió, no se repite. Si la app se cierra, se reanuda en la etapa pendiente.
+
+1. **Probe**: duración, pistas, fps, resolución (`ffprobe`).
+2. **Extraer audio**: WAV 16 kHz mono. Si hay pista de micrófono separada (grabaciones de Inkora), transcribir esa: es la voz del locutor sin ruido de la app.
+3. **Transcribir**: whisper.cpp con VAD, idioma autodetectado o fijado en ajustes, timestamps por palabra. Progreso en vivo hacia la UI.
+4. **Capítulos**: el LLM divide la transcripción en secciones con título y rango de tiempo. Para videos largos, por ventanas con solapamiento (map-reduce).
+5. **Detectar momentos**. Tres fuentes combinadas:
+   - *Transcripción*: el LLM marca frases donde se muestra sin explicar ("aquí podemos ver…", "hacemos esto", "como ven en pantalla") y devuelve rango y qué hay que averiguar visualmente.
+   - *Notas del usuario*: cada nota es un momento de prioridad alta y su texto entra al prompt como pista.
+   - *Cambios visuales*: puntuación de escena de FFmpeg, para cambios de ventana o UI que nadie narra.
+6. **Seleccionar fotogramas**: por momento, antes / durante / después, más los cambios de escena dentro del rango. Descartar duplicados con hash perceptual. Límite configurable por momento.
+7. **OCR**: texto de cada fotograma seleccionado (comandos, rutas, botones). Barato y local; reduce lo que el modelo visual tiene que adivinar.
+8. **Análisis visual**: por momento, enviar fotogramas + transcripción del rango + OCR + notas a un modelo con visión. Salida estructurada: acción realizada, comandos escritos, elementos de UI con caja aproximada, resultado observado, confianza.
+9. **Síntesis**:
+   - **Resumen**: puntos clave, conceptos, herramientas mencionadas, pendientes. Cada punto con su `t_ms`.
+   - **Guía paso a paso**: pasos numerados con captura recortada y resaltado, comandos copiables y enlace al instante.
+   - **Demo guiada**: secuencia de fotogramas con *hotspots* sobre el elemento a pulsar y texto por paso. Navegable dentro de Inkora y exportable a HTML autocontenido.
+   - Opcional: clips cortos o GIF de un paso con FFmpeg.
+10. **Índice para el chat**: transcripción, notas, OCR y descripciones de fotogramas listos para responder con citas.
+
+Si el proveedor no tiene visión, las etapas 8 y 9 trabajan con transcripción + OCR y la UI lo indica. Si el video no tiene audio, el pipeline sigue con momentos visuales y notas.
+
+## 6. Capa de IA
+
+```rust
+pub trait Provider: Send + Sync {
+    fn capabilities(&self) -> Capabilities; // vision, json_schema, streaming, max_context, local
+    async fn complete(&self, req: CompletionRequest) -> Result<Completion>;
+    async fn stream(&self, req: CompletionRequest) -> Result<CompletionStream>;
+}
+```
+
+| Adaptador | Cubre | Orden |
+|---|---|---|
+| **OpenAI-compatible** | OpenAI, OpenRouter, Ollama, LM Studio, llama.cpp server, vLLM | Primero: un solo adaptador da local y nube. |
+| **Anthropic** | API de Claude | Segundo. |
+| **Gemini** | API de Gemini | Tercero. |
+| **ACP** | Claude Code, Codex, Gemini CLI con la suscripción del usuario | Fase 5. Inkora lanza el agente como subproceso y habla ACP por stdio. Las imágenes se envían como contenido de imagen si el agente lo soporta; si no, como archivos en un directorio de trabajo temporal. |
+| **CLI headless** | Respaldo para agentes sin ACP | Modo no interactivo con salida JSON. |
+
+Decisiones de esta capa:
+
+- **Prompts versionados** en `prompts/` con un `prompt_version` que entra al `input_hash`.
+- **Salidas estructuradas**: JSON Schema generado con `schemars`. Si el modelo no soporta schema nativo, se pide JSON en el prompt, se valida y se reintenta una vez con el error.
+- **Presupuesto de contexto**: si la sesión cabe, se envía completa. Si no, map-reduce por capítulos. Para el chat, recuperación por FTS5 primero y embeddings locales solo si hace falta.
+- **Asignación por tarea**: el usuario puede elegir un proveedor para transcripción + texto y otro para visión (por ejemplo, Qwen local para el resumen y un modelo en la nube solo para los fotogramas).
+- **Privacidad**: antes de enviar fotogramas a un proveedor en la nube, confirmación por sesión. Registro visible de qué se envió y a quién. Modo "solo local" que bloquea proveedores remotos.
+
+## 7. Grabación con libobs
+
+- **Fuentes (Windows)**: `monitor_capture`, `window_capture`, `wasapi_output_capture` (audio del sistema), `wasapi_input_capture` (micrófono) y `wasapi_process_output_capture` (audio de una aplicación concreta).
+- **Pistas de audio separadas**: pista 1 mezcla, pista 2 micrófono, pista 3 aplicación. Esto mejora mucho la transcripción.
+- **Codificador**: hardware si está disponible (NVENC, AMF, QSV) y x264 como respaldo. Contenedor MKV durante la grabación (resiste cortes) y remux a MP4 al terminar.
+- **Preview**: display de libobs sobre una ventana hija nativa dentro de la ventana de GPUI.
+- **Reloj de notas**: `t_ms` = tiempo desde el inicio de la salida menos las pausas acumuladas, tomado de las señales de inicio, pausa y reanudación de la salida de OBS. Prueba obligatoria: notas sincronizadas tras pausar y reanudar.
+- **Al detener**: se crea la sesión con las notas ya guardadas y se lanza el pipeline.
+- **Distribución**: `xtask` descarga una versión fija de OBS y copia `obs.dll`, sus dependencias, `obs-plugins/64bit` (solo los módulos usados) y `data/`. Prueba en un Windows limpio sin OBS instalado.
+
+## 8. Interfaz (GPUI)
+
+- **Inicio**: sesiones recientes, botones *Grabar* e *Importar video*, arrastrar y soltar.
+- **Grabación**: selector de fuente y audio, preview, temporizador, panel de notas con `Enter` para enviar y atajo global para marcador rápido.
+- **Sesión**:
+  - Reproductor con timeline. La timeline muestra notas, capítulos y momentos como marcas.
+  - Panel lateral con pestañas: *Notas*, *Transcripción* (resalta el segmento actual, clic para saltar), *Resumen*, *Guía*, *Demo*, *Chat*.
+  - Cualquier `t_ms` mostrado es clicable y lleva el reproductor a ese instante.
+  - Barra de progreso del pipeline por etapa, con reintento por etapa.
+- **Ajustes**: proveedores y modelos, prueba de conexión, modelos de Whisper descargados, GPU, carpeta de sesiones, modo solo local.
+
+## 9. Fases de implementación
+
+Cada fase termina con algo usable y un criterio de salida comprobable.
+
+### Fase 0 — Fundaciones y spikes
+
+Objetivo: eliminar los riesgos técnicos antes de construir encima.
+
+- Workspace de Cargo, `rust-toolchain.toml`, CI en GitHub Actions (`windows-latest`: fmt, clippy, tests).
+- Ventana GPUI mínima con el layout principal.
+- **S1 Reproductor en GPUI**: comparar libmpv (render por software) contra FFmpeg + `cpal`. Medir: reproducción fluida de 1080p30 con audio, seek preciso, CPU, escribir en un input mientras el video corre.
+- **S2 libobs desde Rust**: grabar una ventana con audio de sistema y micrófono en pistas separadas a MKV.
+- **S3 whisper-rs**: transcribir 10 minutos en español con GPU y medir tiempo en el equipo objetivo.
+
+**Salida:** decisiones registradas en `docs/adr/` (reproductor, bindings de OBS, modelo Whisper por defecto) con las mediciones.
+
+### Fase 1 — Importar y revisar
+
+- `inkora-core`, `inkora-store` con migraciones.
+- Importar video (diálogo y arrastrar), probe, crear sesión.
+- Reproductor, timeline, notas con `t_ms`, clic en nota para saltar.
+- Lista de sesiones y reapertura.
+
+**Salida:** importo un video, escribo tres notas mientras se reproduce, cierro la app, la reabro y cada nota me lleva a su instante.
+
+### Fase 2 — Transcripción local
+
+- Extracción de audio, gestión y descarga de modelos Whisper, transcripción en segundo plano con progreso.
+- Panel de transcripción sincronizado y búsqueda FTS5.
+- Sistema de jobs reanudable con `input_hash`.
+
+**Salida:** un video de 30 minutos se transcribe sin congelar la UI, la transcripción sigue al reproductor y al cerrar a mitad la app retoma donde quedó.
+
+### Fase 3 — Entender lo mostrado
+
+- `inkora-ai` con adaptador OpenAI-compatible (Ollama o LM Studio y un proveedor en la nube) y luego Anthropic.
+- Capítulos, detección de momentos, selección de fotogramas, OCR, análisis visual.
+- Resumen y guía paso a paso con capturas y enlaces a `t_ms`.
+- Exportar a Markdown y HTML.
+
+**Salida (video de prueba):** el locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
+
+### Fase 4 — Grabar dentro de Inkora
+
+- `inkora-capture` sobre los resultados del spike S2.
+- Selector de pantalla, ventana y audio de aplicación. Micrófono opcional.
+- Preview, notas en vivo, pausa y reanudación, remux al terminar y paso automático al pipeline.
+- Empaquetado de OBS con `xtask` y prueba en una máquina limpia.
+
+**Salida:** instalo Inkora en un Windows limpio, grabo 5 minutos con pausas y notas, y al terminar la sesión se abre con las notas sincronizadas y el análisis en marcha.
+
+### Fase 5 — Estudiar e interactuar
+
+- Chat sobre la sesión con citas clicables.
+- Demo guiada con hotspots y exportación a HTML autocontenido.
+- Adaptadores ACP y CLI. Adaptador Gemini.
+- Asignación de proveedor por tarea, modo solo local y registro de envíos.
+
+**Salida:** pregunto "¿qué comando usó para escanear puertos?" y la respuesta cita el instante correcto. La demo exportada se abre en un navegador sin Inkora.
+
+### Fase 6 — Producto
+
+- Instalador MSI firmado, actualizaciones, crash reports locales.
+- Rendimiento con videos de 2 horas.
+- Accesibilidad básica, tema claro y oscuro, i18n (español e inglés).
+- Documentación de usuario y aviso de licencias de terceros.
+
+## 10. Calidad y pruebas
+
+- **Unitarias**: modelo de dominio, reloj de notas con pausas, selección de fotogramas, parseo de salidas del LLM.
+- **Integración**: fixtures generados con FFmpeg (`testsrc` + tono + texto quemado en pantalla) para probar probe, extracción, escenas y OCR sin archivos pesados en el repo.
+- **Proveedor simulado**: `MockProvider` con respuestas grabadas para probar el pipeline completo sin red.
+- **Evaluación de IA**: un set de 3 a 5 grabaciones reales con los pasos esperados escritos a mano. Cada cambio de prompt o modelo se compara contra ese set con una rúbrica (pasos encontrados, comandos correctos, `t_ms` dentro de ±3 s).
+
+## 11. Riesgos y mitigaciones
+
+| Riesgo | Mitigación |
+|---|---|
+| GPUI cambia su API o no tiene un widget necesario | `rev` fijado, actualizaciones deliberadas, `gpui-component` para lo básico, UI aislada del resto de crates. La migración al repo oficial `zed-industries/gpui` queda como tarea explícita cuando publique su primer release. |
+| Video dentro de GPUI | Spike S1 antes de todo lo demás. Plan B: ventana hija nativa para el reproductor. |
+| Empaquetar libobs | Grabación en fase 4, después de que importar ya funcione. Prueba en máquina limpia como criterio de salida. |
+| Whisper lento en gama media | Modelo por defecto según la medición S3, GPU opcional, transcripción en segundo plano y por pista de micrófono. |
+| Modelos visuales locales imprecisos | OCR como apoyo, confianza visible por paso, posibilidad de usar un proveedor en la nube solo para visión. |
+| Agentes ACP con soporte desigual de imágenes | Detección de capacidades y respaldo con archivos en un directorio de trabajo. |
+| Privacidad de lo grabado | Local por defecto, confirmación antes de enviar fotogramas, modo solo local. |
+| Licencia GPL de libobs | Decisión pendiente (ver abajo) antes de la primera distribución. |
+
+## 12. Decisiones pendientes
+
+1. **Licencia.** libobs es GPL v2 o posterior y GPUI es Apache 2.0. Ambas son compatibles bajo **GPL-3.0-or-later**, que es la recomendación si Inkora se distribuye con libobs enlazado. Si se quiere código cerrado, la grabación tendría que hacerse sin libobs (por ejemplo, Windows Graphics Capture + WASAPI + Media Foundation directamente).
+2. **Hardware mínimo** (GPU, RAM) para fijar el modelo Whisper y el modelo local por defecto.
+3. **Primer proveedor en la nube** para la fase 3.
+4. **Idiomas**: español como principal; confirmar si los resultados deben poder generarse en otro idioma que el del video.
+5. **Importar: copiar o referenciar** el archivo original por defecto.
