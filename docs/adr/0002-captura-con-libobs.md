@@ -33,7 +33,7 @@ Monitor principal (DXGI) + audio del sistema (`wasapi_output_capture`) + micróf
 | Audio del sistema (tono de prueba) | pistas 1 y 2 con señal, pista 3 en silencio |
 | Runtime OBS junto al exe | ~96 MB sin optimizar (DLLs + `obs-plugins` + `data`) |
 
-El equipo de desarrollo **no tiene micrófono**, así que la pista de micrófono quedó vacía (`Device 'default' failed to start`). Hay que repetir esa parte en un equipo con micrófono.
+**Micrófono:** en la primera corrida no había micrófono conectado (`Device 'default' failed to start`). Con el micrófono Realtek conectado, una grabación de 10 s + pausa 3 s + 10 s dio la pista 3 (solo micrófono) con `max_volume` de **−12,7 dB** y una duración de 20,033 s frente a 20,002 s esperados.
 
 ## Decisión
 
@@ -46,4 +46,4 @@ Usar **`libobs-rs`** con la versión de OBS fijada por el crate (32.1.0). Escrib
 
 - La versión de OBS la marca `libobs-rs`; actualizar OBS implica actualizar los crates.
 - Para distribuir: copiar el runtime que deja `cargo-obs-build` (podando PDBs, Qt y plugins no usados) o descargarlo en el primer uso con `libobs-bootstrapper`. Decidir en la fase 4 junto con la prueba en Windows limpio.
-- Pendiente para la fase 4: captura de ventana con audio de la aplicación (`wasapi_process_output_capture`, disponible vía `WindowCaptureSourceBuilder::set_capture_audio`), preview y la prueba con micrófono real.
+- Pendiente para la fase 4: captura de ventana con audio de la aplicación (`wasapi_process_output_capture`, disponible vía `WindowCaptureSourceBuilder::set_capture_audio`) y preview.

@@ -35,7 +35,7 @@ cargo run -p s1-player --release -- vendor/samples/test-1080p30.mp4 <sw|wid> --a
 
 El error se mide leyendo `time-pos` cuando `seeking` pasa a falso, así que incluye 1–2 cuadros de reproducción posteriores: el salto cae en el cuadro correcto.
 
-Pendiente de prueba manual: escribir notas con fluidez mientras corre el video (`cargo run -p s1-player --release -- <video> wid`).
+**Prueba manual (usuario):** en modo `wid` escribir notas mientras corre el video se siente fluido y saltar a una nota funciona. En modo `sw` los saltos se perciben más lentos, coherente con las latencias medidas. Hallazgo de UI: las notas no ajustaban el texto y el campo era de una sola línea; corregido con burbujas que ajustan el texto y un área de texto que crece (Enter guarda, Shift+Enter nueva línea).
 
 ## Decisión
 

@@ -195,11 +195,11 @@ Objetivo: eliminar los riesgos técnicos antes de construir encima.
 
 **Salida:** decisiones registradas en `docs/adr/` (reproductor, bindings de OBS, modelo Whisper por defecto) con las mediciones.
 
-**Estado (2026-12-06):** completada salvo pruebas manuales pendientes.
+**Estado (2026-12-06):** completada, incluidas las pruebas manuales.
 [ADR 0001](adr/0001-reproductor-de-video.md): libmpv en ventana hija.
 [ADR 0002](adr/0002-captura-con-libobs.md): `libobs-rs` con OBS 32.1.0.
 [ADR 0003](adr/0003-transcripcion-local.md): `large-v3-turbo-q5_0` con CUDA.
-Pendiente: escribir notas durante la reproducción (S1, manual) y grabar con micrófono real (S2).
+Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −12,7 dB en su pista (S2).
 
 ### Fase 1 — Importar y revisar
 

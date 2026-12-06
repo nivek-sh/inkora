@@ -1,10 +1,10 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, FontWeight, IntoElement, Render, Subscription, Task, Window, black, div, px,
-    relative, white,
+    Context, Entity, FontWeight, IntoElement, Render, ScrollHandle, Subscription, Task, Window,
+    black, div, px, relative, white,
 };
 use inkora_core::{MediaTime, Note, NoteOrigin, insert_sorted};
 
@@ -18,21 +18,28 @@ const DEMO_DURATION: MediaTime = MediaTime::from_millis(10 * 60 * 1000);
 pub struct Workspace {
     clock: PlaybackClock,
     notes: Vec<Note>,
-    note_input: Entity<InputState>,
+    note_input: Entity<TextareaState>,
+    notes_scroll: ScrollHandle,
     ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let note_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Escribe una nota y pulsa Enter…"));
+        // Chat-style composer: grows with the text, Enter saves, Shift+Enter breaks the line.
+        let note_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder("Escribe una nota…")
+        });
 
         let subscription = cx.subscribe_in(
             &note_input,
             window,
             |this, input, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+                // Shift+Enter also emits PressEnter after inserting the line break.
+                if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.submit_note(input, window, cx);
                 }
             },
@@ -42,6 +49,7 @@ impl Workspace {
             clock: PlaybackClock::new(),
             notes: Vec::new(),
             note_input,
+            notes_scroll: ScrollHandle::new(),
             ticker: None,
             _subscriptions: vec![subscription],
         }
@@ -49,7 +57,7 @@ impl Workspace {
 
     fn submit_note(
         &mut self,
-        input: &Entity<InputState>,
+        input: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -60,7 +68,12 @@ impl Workspace {
         // The note belongs to the instant the user started writing about;
         // using the moment Enter is pressed is good enough for now.
         let note = Note::new(self.clock.position(), text, NoteOrigin::Review);
+        let t = note.t;
         insert_sorted(&mut self.notes, note);
+        // Bring the new note into view; same-time notes keep insertion order,
+        // so it is the last one at or before `t`.
+        let idx = self.notes.partition_point(|n| n.t <= t) - 1;
+        self.notes_scroll.scroll_to_item(idx);
         input.update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
     }
@@ -244,24 +257,31 @@ impl Workspace {
 
     fn render_notes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // Chat bubbles: the timestamp jumps to the instant, the text wraps to
+        // the panel width and keeps the user's line breaks.
         let rows = self.notes.iter().enumerate().map(|(i, note)| {
             let t = note.t;
-            h_flex()
-                .gap_2()
+            v_flex()
+                .w_full()
                 .items_start()
+                .gap_1()
                 .py_1()
                 .child(
                     Button::new(("note-t", i))
                         .label(note.t.to_string())
                         .ghost()
+                        .xsmall()
                         .tooltip("Ir a este instante")
                         .on_click(cx.listener(move |this, _, _, cx| this.seek(t, cx))),
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .pt_1()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.muted)
                         .text_sm()
                         .child(note.text.clone()),
                 )
@@ -287,6 +307,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.notes_scroll)
                     .px_3()
                     .py_2()
                     .when(self.notes.is_empty(), |list| {
@@ -300,11 +321,18 @@ impl Workspace {
                     .children(rows),
             )
             .child(
-                div()
+                v_flex()
+                    .gap_1()
                     .p_3()
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(Input::new(&self.note_input)),
+                    .child(Textarea::new(&self.note_input))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Enter guarda · Shift+Enter nueva línea"),
+                    ),
             )
     }
 }

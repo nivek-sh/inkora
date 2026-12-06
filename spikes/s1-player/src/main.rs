@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Bounds, Context, Entity, ImageSource, IntoElement, ObjectFit, Pixels, Render, RenderImage,
@@ -168,7 +168,7 @@ struct Player {
     duration: MediaTime,
     paused: bool,
     notes: Vec<Note>,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     pending_seek: Option<PendingSeek>,
     seeks: Vec<SeekResult>,
     cpu: CpuMeter,
@@ -221,13 +221,18 @@ impl Player {
         };
         mpv.command(&["loadfile", &args.video.to_string_lossy()])?;
 
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Nota mientras se reproduce…"));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder("Nota mientras se reproduce…")
+        });
         let sub = cx.subscribe_in(
             &input,
             window,
             |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
+                // Shift+Enter also emits PressEnter after inserting the line break.
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
                     let text = input.read(cx).value().trim().to_string();
                     if !text.is_empty() {
                         insert_sorted(
@@ -458,15 +463,29 @@ impl Render for Player {
 
         let notes = self.notes.iter().enumerate().map(|(i, n)| {
             let t = n.t;
-            h_flex()
-                .gap_2()
+            v_flex()
+                .w_full()
+                .items_start()
+                .gap_1()
+                .py_1()
                 .child(
                     Button::new(("n", i))
                         .ghost()
+                        .xsmall()
                         .label(n.t.to_string())
                         .on_click(cx.listener(move |this, _, _, _| this.seek(t))),
                 )
-                .child(div().text_sm().child(n.text.clone()))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.muted)
+                        .text_sm()
+                        .child(n.text.clone()),
+                )
         });
 
         h_flex()
@@ -536,6 +555,7 @@ impl Render for Player {
             .child(
                 v_flex()
                     .w(px(320.))
+                    .flex_none()
                     .h_full()
                     .border_l_1()
                     .border_color(theme.border)
@@ -544,11 +564,12 @@ impl Render for Player {
                         v_flex()
                             .id("notes")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .p_2()
                             .children(notes),
                     )
-                    .child(div().p_2().child(Input::new(&self.input))),
+                    .child(div().p_2().child(Textarea::new(&self.input))),
             )
     }
 }
