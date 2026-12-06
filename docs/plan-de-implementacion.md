@@ -1,6 +1,6 @@
 # Inkora: plan de implementación
 
-> Estado: borrador 1 · Plataforma inicial: Windows 11 · Lenguaje: Rust
+> Estado: borrador 2 · Plataforma inicial: Windows 11 · Lenguaje: Rust
 
 ## 1. Qué construimos
 
@@ -11,6 +11,13 @@ Inkora es una aplicación de escritorio que convierte una grabación de pantalla
 3. **Procesamiento**: transcripción local con Whisper. Detección de los momentos donde el locutor *muestra* algo que no *dice*. Análisis visual de esos fotogramas.
 4. **Salidas**: resumen, guía paso a paso con capturas, demo guiada navegable y un chat para preguntar sobre la sesión. Todo enlaza al instante exacto del video.
 5. **IA intercambiable**: modelos locales (Ollama, LM Studio, llama.cpp), API keys (OpenAI, Anthropic, Gemini, OpenRouter) y agentes con suscripción vía ACP o CLI.
+6. **Instrucciones de sesión (prompt inicial)**: texto libre y opcional que el usuario escribe al grabar, al importar o después, y que guía a la IA en dos sentidos:
+   - *qué hay en el video o el audio* (por ejemplo, "se muestra un documento Word", "el que habla en inglés es el invitado");
+   - *qué salida espera* (formato, nivel de detalle y fidelidad: literal o resumida).
+
+   Ejemplo: *"A lo largo del video se está mostrando un documento Word con varios puntos y texto que me interesan de forma literal, sin modificación ni resúmenes. Utilizando el video, trata de recrear ese documento con la información disponible."*
+
+   Las instrucciones se pueden editar y regenerar, guardar como plantilla y reutilizar. Si piden una salida que no es resumen, guía ni demo, se genera como **salida personalizada** junto a las demás.
 
 **Principio rector:** el tiempo del archivo (`t_ms`, milisegundos de media) es la clave común. Notas, segmentos de transcripción, fotogramas, pasos de la guía y citas del chat se referencian por `t_ms`. Así todo sigue enlazado al reabrir la sesión o al regenerar resultados con otro modelo.
 
@@ -19,9 +26,9 @@ Inkora es una aplicación de escritorio que convierte una grabación de pantalla
 | Área | Elección | Notas |
 |---|---|---|
 | UI | **GPUI** vía **`gpui-kit` 0.12** (crates.io) | `gpui-kit` fija un snapshot de GPUI publicado como `gpui-pre` (0.3.15 = `zed@a36d485`) e incluye `gpui-component`, así ambos siempre coinciden. Destino: el repo oficial [`zed-industries/gpui`](https://github.com/zed-industries/gpui), anunciado en nov. 2026 pero aún sin código ni releases (dic. 2026). Migrar cuando publique su primer release. |
-| Captura | **libobs** vía FFI | Evaluar los crates `libobs-rs`/`libobs-wrapper`. Si no convencen, bindings propios con `bindgen` sobre una versión fija de OBS. |
+| Captura | **libobs** vía `libobs-rs` | `libobs-simple` + `libobs-wrapper` con OBS 32.1.0 ([ADR 0002](adr/0002-captura-con-libobs.md)). |
 | Media (importar, extraer) | **FFmpeg** | Binario empaquetado e invocado como subproceso para probe, extracción de audio, fotogramas, detección de escena y clips. Más adelante, `ffmpeg-next` si hace falta en proceso. |
-| Reproductor | **Por decidir en el spike S1** | A: `libmpv` con render por software hacia una imagen GPUI. B: decodificación FFmpeg propia + audio con `cpal`. |
+| Reproductor | **libmpv** en ventana hija nativa | Cargado en tiempo de ejecución; render por software solo si hay que dibujar encima del video ([ADR 0001](adr/0001-reproductor-de-video.md)). |
 | Transcripción | **whisper.cpp** vía `whisper-rs` | Features `cuda` / `vulkan`. VAD activado. Timestamps por palabra. Modelos descargados en el primer uso con checksum. |
 | OCR | **Windows.Media.Ocr** (crate `windows`) | Local, gratis, suficiente para texto de UI y terminal. |
 | Similitud de imagen | `image` + `image_hasher` | Hash perceptual para descartar fotogramas repetidos. |
@@ -93,15 +100,17 @@ Al importar, el usuario elige entre **copiar** el archivo o **referenciarlo** (p
 
 | Tabla | Campos clave |
 |---|---|
-| `sessions` | id, title, source (`recorded`/`imported`), media_path, duration_ms, created_at, status |
+| `sessions` | id, title, source (`recorded`/`imported`), media_path, duration_ms, created_at, status, active_brief_id |
+| `session_briefs` | id, session_id, version, text (instrucciones del usuario), plan_json (interpretación estructurada), created_at |
+| `brief_templates` | id, name, text, created_at |
 | `media_tracks` | session_id, index, kind (video/audio), label (`mic`, `app`, `mix`), codec |
 | `notes` | id, session_id, t_ms, text, kind (`note`, `marker`, `question`), origin (`live`, `review`) |
 | `transcript_segments` | session_id, start_ms, end_ms, text, speaker?, track, confidence |
 | `transcript_words` | segment_id, start_ms, end_ms, word, prob |
-| `frames` | id, session_id, t_ms, path, phash, scene_score, reason (`scene`, `note`, `cue`, `moment`), ocr_text |
+| `frames` | id, session_id, t_ms, path, phash, scene_score, sharpness, reason (`scene`, `note`, `cue`, `moment`, `brief`), ocr_text |
 | `moments` | id, session_id, start_ms, end_ms, cue_text, question, source (`transcript`, `note`, `visual`) |
 | `steps` | id, session_id, moment_id, order, title, action, commands_json, ui_targets_json, frame_ids |
-| `artifacts` | session_id, kind (`summary`, `guide`, `demo`, `chapters`), content_json, provider, model, prompt_version, input_hash, created_at |
+| `artifacts` | session_id, kind (`summary`, `guide`, `demo`, `chapters`, `custom`), title, brief_id, content_json, provider, model, prompt_version, input_hash, created_at |
 | `chat_messages` | session_id, role, content, citations_json (lista de `t_ms`), provider |
 | `jobs` | session_id, stage, status, progress, error, input_hash, started_at, finished_at |
 | `providers` | id, kind, name, base_url, model, capabilities_json (la key va a `keyring`) |
@@ -110,8 +119,16 @@ FTS5 sobre transcripción, notas y OCR para búsqueda dentro de la sesión y ent
 
 ## 5. Pipeline de procesamiento
 
-Cada etapa guarda su resultado con un `input_hash` (entradas + modelo + versión de prompt). Si nada cambió, no se repite. Si la app se cierra, se reanuda en la etapa pendiente.
+Cada etapa guarda su resultado con un `input_hash` (entradas + modelo + versión de prompt + instrucciones de sesión si la etapa las usa). Si nada cambió, no se repite. Si la app se cierra, se reanuda en la etapa pendiente.
 
+0. **Interpretar instrucciones** (solo si el usuario escribió alguna): el LLM convierte el texto libre en un plan estructurado (`plan_json`, validado con schema):
+   - *objetivos*: qué buscar y dónde (`visual`, `audio` o ambos), por ejemplo "documento Word en pantalla";
+   - *salida*: tipo (`summary`, `guide`, `demo` o `custom`), título y formato (Markdown, tabla, lista…);
+   - *fidelidad*: `literal` (transcribir sin parafrasear) o `synthesized` (resumir y reordenar);
+   - *muestreo*: denso mientras el objetivo visual está en pantalla o normal por momentos;
+   - *vocabulario*: nombres propios y términos que entran al *initial prompt* de Whisper (ver [ADR 0003](adr/0003-transcripcion-local.md)).
+
+   La UI muestra el plan para que el usuario lo confirme o corrija antes de las etapas caras. Sin instrucciones, el pipeline usa el plan por defecto (resumen + guía).
 1. **Probe**: duración, pistas, fps, resolución (`ffprobe`).
 2. **Extraer audio**: WAV 16 kHz mono. Si hay pista de micrófono separada (grabaciones de Inkora), transcribir esa: es la voz del locutor sin ruido de la app.
 3. **Transcribir**: whisper.cpp con VAD, idioma autodetectado o fijado en ajustes, timestamps por palabra. Progreso en vivo hacia la UI.
@@ -127,10 +144,24 @@ Cada etapa guarda su resultado con un `input_hash` (entradas + modelo + versión
    - **Resumen**: puntos clave, conceptos, herramientas mencionadas, pendientes. Cada punto con su `t_ms`.
    - **Guía paso a paso**: pasos numerados con captura recortada y resaltado, comandos copiables y enlace al instante.
    - **Demo guiada**: secuencia de fotogramas con *hotspots* sobre el elemento a pulsar y texto por paso. Navegable dentro de Inkora y exportable a HTML autocontenido.
+   - **Salida personalizada**: la que pidan las instrucciones de sesión, con el formato y la fidelidad del plan. Cada bloque enlaza a los `t_ms` de donde salió.
    - Opcional: clips cortos o GIF de un paso con FFmpeg.
-10. **Índice para el chat**: transcripción, notas, OCR y descripciones de fotogramas listos para responder con citas.
+10. **Índice para el chat**: transcripción, notas, OCR y descripciones de fotogramas listos para responder con citas. Las instrucciones de sesión también entran como contexto del chat.
 
 Si el proveedor no tiene visión, las etapas 8 y 9 trabajan con transcripción + OCR y la UI lo indica. Si el video no tiene audio, el pipeline sigue con momentos visuales y notas.
+
+### Modo literal: reconstruir lo que se muestra
+
+Caso del ejemplo: un documento que se ve en pantalla (Word, PDF, una página web, código) y que el usuario quiere tal cual, sin resumir. Las etapas 5 a 9 cambian así cuando el plan pide `fidelity: literal` sobre un objetivo visual:
+
+1. **Localizar el objetivo**: muestreo cada 0,5–1 s, OCR rápido y clasificación (el VLM o reglas sobre el OCR) para marcar los intervalos donde el documento está visible.
+2. **Mejor fotograma por posición**: dentro de cada intervalo, agrupar fotogramas por contenido (hash perceptual + texto OCR) y quedarse con el más nítido de cada grupo (varianza del laplaciano, sin desenfoque de movimiento ni transiciones). Si el video tiene zoom o la ventana es pequeña, recortar la región del documento a resolución completa.
+3. **Transcripción por fotograma**: OCR a resolución completa primero (fuente de verdad del texto) y luego el VLM con el fotograma + el OCR para recuperar la estructura (títulos, viñetas, numeración, tablas, negritas) y corregir errores evidentes del OCR, con instrucción de **no reescribir**.
+4. **Unir posiciones de desplazamiento**: alinear el texto de fotogramas consecutivos por las líneas que se solapan (comparación de secuencias) para formar un solo documento sin duplicados, siguiendo el orden en que aparece en pantalla.
+5. **Huecos y verificación**: lo que nunca se vio completo o no se lee se marca como `[ilegible · mm:ss]` o `[no mostrado]`, nunca se inventa. Cada párrafo guarda los `t_ms` de los fotogramas de donde salió. Una comprobación final compara el resultado con el OCR y señala las líneas que no aparecen en ningún fotograma.
+6. **Exportar**: Markdown y DOCX conservando la estructura, con un anexo opcional de fotogramas fuente.
+
+El audio sigue disponible como contexto (por ejemplo, si el locutor lee en voz alta una parte que se ve borrosa), pero en modo literal solo sirve para marcar coincidencias, no para rellenar texto.
 
 ## 6. Capa de IA
 
@@ -155,6 +186,7 @@ Decisiones de esta capa:
 - **Prompts versionados** en `prompts/` con un `prompt_version` que entra al `input_hash`.
 - **Salidas estructuradas**: JSON Schema generado con `schemars`. Si el modelo no soporta schema nativo, se pide JSON en el prompt, se valida y se reintenta una vez con el error.
 - **Presupuesto de contexto**: si la sesión cabe, se envía completa. Si no, map-reduce por capítulos. Para el chat, recuperación por FTS5 primero y embeddings locales solo si hace falta.
+- **Instrucciones de sesión**: entran en todos los prompts de análisis y síntesis como un bloque delimitado de *instrucciones del usuario*, separado de las instrucciones del sistema, que siguen mandando sobre el formato JSON, las citas por `t_ms` y la regla de no inventar. Cambiarlas invalida solo las etapas que las usan (por su `input_hash`), no la transcripción ni el OCR ya hechos, salvo que cambie el vocabulario para Whisper.
 - **Asignación por tarea**: el usuario puede elegir un proveedor para transcripción + texto y otro para visión (por ejemplo, Qwen local para el resumen y un modelo en la nube solo para los fotogramas).
 - **Privacidad**: antes de enviar fotogramas a un proveedor en la nube, confirmación por sesión. Registro visible de qué se envió y a quién. Modo "solo local" que bloquea proveedores remotos.
 
@@ -171,10 +203,13 @@ Decisiones de esta capa:
 ## 8. Interfaz (GPUI)
 
 - **Inicio**: sesiones recientes, botones *Grabar* e *Importar video*, arrastrar y soltar.
+- **Grabación e importación**: campo opcional *Instrucciones para la IA* (área de texto que crece, con selector de plantillas) en el diálogo de grabar y en el de importar.
 - **Grabación**: selector de fuente y audio, preview, temporizador, panel de notas con `Enter` para enviar y atajo global para marcador rápido.
 - **Sesión**:
-  - Reproductor con timeline. La timeline muestra notas, capítulos y momentos como marcas.
-  - Panel lateral con pestañas: *Notas*, *Transcripción* (resalta el segmento actual, clic para saltar), *Resumen*, *Guía*, *Demo*, *Chat*.
+  - Reproductor con timeline. La timeline muestra notas, capítulos y momentos como marcas, y los intervalos donde se detectó el objetivo de las instrucciones.
+  - Panel lateral con pestañas: *Notas*, *Transcripción* (resalta el segmento actual, clic para saltar), *Resumen*, *Guía*, *Demo*, *Chat* y una pestaña por cada salida personalizada.
+  - Bloque *Instrucciones* en la cabecera de la sesión: ver y editar el texto, revisar el plan interpretado, *Regenerar* y *Guardar como plantilla*. Las versiones anteriores quedan en el historial.
+  - En la salida personalizada, cada párrafo enlaza al fotograma fuente y los huecos `[ilegible]` llevan al instante para revisarlos a mano.
   - Cualquier `t_ms` mostrado es clicable y lleva el reproductor a ese instante.
   - Barra de progreso del pipeline por etapa, con reintento por etapa.
 - **Ajustes**: proveedores y modelos, prueba de conexión, modelos de Whisper descargados, GPU, carpeta de sesiones, modo solo local.
@@ -207,6 +242,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - Importar video (diálogo y arrastrar), probe, crear sesión.
 - Reproductor, timeline, notas con `t_ms`, clic en nota para saltar.
 - Lista de sesiones y reapertura.
+- Campo *Instrucciones para la IA* al importar y en la sesión, guardado en `session_briefs` (todavía sin uso hasta la fase 3).
 
 **Salida:** importo un video, escribo tres notas mientras se reproduce, cierro la app, la reabro y cada nota me lleva a su instante.
 
@@ -223,15 +259,20 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - `inkora-ai` con adaptador OpenAI-compatible (Ollama o LM Studio y un proveedor en la nube) y luego Anthropic.
 - Capítulos, detección de momentos, selección de fotogramas, OCR, análisis visual.
 - Resumen y guía paso a paso con capturas y enlaces a `t_ms`.
-- Exportar a Markdown y HTML.
+- Instrucciones de sesión: interpretación a plan, confirmación en la UI, salida personalizada y modo literal.
+- Exportar a Markdown y HTML; DOCX para salidas personalizadas.
 
-**Salida (video de prueba):** el locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
+**Salida (videos de prueba):**
+
+1. El locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
+2. Un video recorre con scroll un documento Word de 3 páginas con títulos, viñetas y una tabla. Con las instrucciones del ejemplo de la sección 1, Inkora reconstruye el documento con al menos un 98 % de caracteres correctos, la misma estructura, sin párrafos inventados y con los huecos marcados.
 
 ### Fase 4 — Grabar dentro de Inkora
 
 - `inkora-capture` sobre los resultados del spike S2.
 - Selector de pantalla, ventana y audio de aplicación. Micrófono opcional.
 - Preview, notas en vivo, pausa y reanudación, remux al terminar y paso automático al pipeline.
+- Instrucciones para la IA en el diálogo de grabación (se pueden escribir antes o durante la grabación).
 - Empaquetado de OBS con `xtask` y prueba en una máquina limpia.
 
 **Salida:** instalo Inkora en un Windows limpio, grabo 5 minutos con pausas y notas, y al terminar la sesión se abre con las notas sincronizadas y el análisis en marcha.
@@ -242,6 +283,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - Demo guiada con hotspots y exportación a HTML autocontenido.
 - Adaptadores ACP y CLI. Adaptador Gemini.
 - Asignación de proveedor por tarea, modo solo local y registro de envíos.
+- Plantillas de instrucciones: guardar, editar y elegir al grabar o importar. Varias salidas personalizadas por sesión.
 
 **Salida:** pregunto "¿qué comando usó para escanear puertos?" y la respuesta cita el instante correcto. La demo exportada se abre en un navegador sin Inkora.
 
@@ -258,6 +300,8 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - **Integración**: fixtures generados con FFmpeg (`testsrc` + tono + texto quemado en pantalla) para probar probe, extracción, escenas y OCR sin archivos pesados en el repo.
 - **Proveedor simulado**: `MockProvider` con respuestas grabadas para probar el pipeline completo sin red.
 - **Evaluación de IA**: un set de 3 a 5 grabaciones reales con los pasos esperados escritos a mano. Cada cambio de prompt o modelo se compara contra ese set con una rúbrica (pasos encontrados, comandos correctos, `t_ms` dentro de ±3 s).
+- **Evaluación del modo literal**: videos generados a partir de documentos conocidos (DOCX o PDF abiertos y recorridos con scroll a distintas velocidades y zoom). Métricas: tasa de error de caracteres y de líneas frente al original, estructura (títulos y viñetas) y **texto inventado** (líneas del resultado que no están en el original), que debe ser cero.
+- **Interpretación de instrucciones**: casos de prueba con textos de instrucciones y el `plan_json` esperado (objetivo, tipo de salida, fidelidad).
 
 ## 11. Riesgos y mitigaciones
 
@@ -269,6 +313,9 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 | Whisper lento en gama media | Modelo por defecto según la medición S3, GPU opcional, transcripción en segundo plano y por pista de micrófono. |
 | Modelos visuales locales imprecisos | OCR como apoyo, confianza visible por paso, posibilidad de usar un proveedor en la nube solo para visión. |
 | Agentes ACP con soporte desigual de imágenes | Detección de capacidades y respaldo con archivos en un directorio de trabajo. |
+| El modelo parafrasea, resume o inventa en modo literal | OCR como fuente de verdad, VLM solo para estructura y correcciones evidentes, verificación final contra el OCR, huecos marcados y fotograma fuente por párrafo. |
+| Texto ilegible por resolución, compresión o scroll rápido | Mejor fotograma por posición, recorte a resolución completa, aviso al usuario con los instantes problemáticos. Recomendar en la grabación una resolución y un zoom mínimos cuando las instrucciones piden texto literal. |
+| Instrucciones ambiguas o contradictorias | El plan interpretado se muestra antes de procesar; el usuario lo corrige. Las reglas del sistema (formato, citas, no inventar) prevalecen sobre las instrucciones. |
 | Privacidad de lo grabado | Local por defecto, confirmación antes de enviar fotogramas, modo solo local. |
 | Licencia GPL de libobs | Decisión pendiente (ver abajo) antes de la primera distribución. |
 
@@ -279,3 +326,4 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 3. **Primer proveedor en la nube** para la fase 3.
 4. **Idiomas**: español como principal; confirmar si los resultados deben poder generarse en otro idioma que el del video.
 5. **Importar: copiar o referenciar** el archivo original por defecto.
+6. **Exportar DOCX**: generarlo en Rust (por ejemplo `docx-rs`) o convertir el Markdown con Pandoc empaquetado.
