@@ -1,7 +1,7 @@
 //! Spike S3: how fast does whisper.cpp transcribe Spanish on this machine?
 //!
 //! ```text
-//! cargo run -p s3-whisper --release [--features cuda] -- <model.bin> <media file> [lang] [threads]
+//! [S3_PROMPT="…"] cargo run -p s3-whisper --release [--features cuda] -- <model.bin> <media file> [lang] [threads]
 //! ```
 //!
 //! Any media file works: ffmpeg (on PATH) decodes it to 16 kHz mono f32.
@@ -33,6 +33,7 @@ struct Report {
     media: String,
     gpu_feature: &'static str,
     threads: i32,
+    prompt: Option<String>,
     audio_secs: f64,
     decode_secs: f64,
     load_secs: f64,
@@ -51,6 +52,8 @@ fn main() -> Result<()> {
         Some(t) => t.parse().context("arg 4: thread count")?,
         None => std::thread::available_parallelism().map_or(4, |n| n.get() as i32),
     };
+    // Optional context for the decoder, e.g. to nudge punctuation and casing.
+    let prompt = std::env::var("S3_PROMPT").ok().filter(|p| !p.is_empty());
 
     let t0 = Instant::now();
     let samples = decode_audio(&media)?;
@@ -70,6 +73,9 @@ fn main() -> Result<()> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some(&lang));
     params.set_n_threads(threads);
+    if let Some(p) = &prompt {
+        params.set_initial_prompt(p);
+    }
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -104,6 +110,7 @@ fn main() -> Result<()> {
             "cpu"
         },
         threads,
+        prompt: prompt.clone(),
         audio_secs,
         decode_secs,
         load_secs,
@@ -115,9 +122,10 @@ fn main() -> Result<()> {
     let out_dir = Path::new("spikes/out");
     std::fs::create_dir_all(out_dir)?;
     let stem = format!(
-        "s3-{}-{}",
+        "s3-{}-{}{}",
         report.model.trim_end_matches(".bin"),
-        report.gpu_feature
+        report.gpu_feature,
+        if report.prompt.is_some() { "-prompt" } else { "" }
     );
     std::fs::write(
         out_dir.join(format!("{stem}.segments.json")),

@@ -2,7 +2,7 @@
 
 Aplicación de escritorio que convierte una grabación de pantalla en material de estudio: graba (o importa) un video, deja notas ancladas al instante, transcribe localmente con Whisper y usa IA para encontrar lo que se *muestra* pero no se *dice*, generando resumen, guía paso a paso y demo guiada.
 
-> Estado: **fase 0** (fundaciones y spikes). Ver el [plan de implementación](docs/plan-de-implementacion.md).
+> Estado: **fase 0 completada** (fundaciones y spikes). Ver el [plan de implementación](docs/plan-de-implementacion.md) y las decisiones en [`docs/adr/`](docs/adr/).
 
 ## Estructura
 
