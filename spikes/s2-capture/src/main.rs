@@ -53,7 +53,7 @@ fn main() -> Result<()> {
     let mut scene = obs.scene("main", Some(0))?;
     let monitors = MonitorCaptureSourceBuilder::get_monitors()?;
     let monitor = monitors.first().context("no monitors found")?;
-    let mut monitor_item = obs
+    let monitor_item = obs
         .source_builder::<MonitorCaptureSourceBuilder, _>("monitor")?
         .set_monitor(monitor)
         .set_capture_method(ObsDisplayCaptureMethod::MethodDXGI)
@@ -68,14 +68,14 @@ fn main() -> Result<()> {
     let desktop_type = obs
         .source_type(DESKTOP_AUDIO)?
         .with_context(|| format!("{DESKTOP_AUDIO} not available"))?;
-    let desktop = obs.create_source(&desktop_type, "system-audio", None)?;
+    let desktop = obs.create_source(&desktop_type, "system-audio", Some(default_device(&obs)?))?;
     desktop.set_audio_mixes(AudioMixMask::empty().with_mix(all).with_mix(system_only))?;
     scene.add(desktop.clone())?;
 
     let mic_type = obs
         .source_type(MIC_AUDIO)?
         .with_context(|| format!("{MIC_AUDIO} not available"))?;
-    let mic = obs.create_source(&mic_type, "microphone", None)?;
+    let mic = obs.create_source(&mic_type, "microphone", Some(default_device(&obs)?))?;
     mic.set_audio_mixes(AudioMixMask::empty().with_mix(all).with_mix(mic_only))?;
     scene.add(mic.clone())?;
 
@@ -160,4 +160,12 @@ fn ffprobe(file: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .trim()
         .replace('\n', " | "))
+}
+
+/// WASAPI sources follow the Windows default device when `device_id` is "default".
+fn default_device(obs: &ObsContext) -> Result<libobs_wrapper::data::ObsData> {
+    Ok(libobs_wrapper::data::ObsData::from_json(
+        r#"{"device_id":"default"}"#,
+        obs.runtime().clone(),
+    )?)
 }

@@ -117,12 +117,18 @@ impl Mpv {
             mpv.api.check(code, &format!("option {k:?}={v:?}"))?;
         }
         // SAFETY: valid handle, called once.
-        mpv.api.check(unsafe { (mpv.api.initialize)(mpv.handle) }, "mpv_initialize")?;
+        mpv.api.check(
+            unsafe { (mpv.api.initialize)(mpv.handle) },
+            "mpv_initialize",
+        )?;
         Ok(mpv)
     }
 
     pub fn command(&self, args: &[&str]) -> Result<()> {
-        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a)).collect::<Result<_, _>>()?;
+        let owned: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(*a))
+            .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(ptr::null());
         // SAFETY: NULL-terminated array of valid C strings that outlive the call.
@@ -135,7 +141,12 @@ impl Mpv {
         let mut out = 0f64;
         // SAFETY: FORMAT_DOUBLE writes one f64 into `out`.
         let code = unsafe {
-            (self.api.get_property)(self.handle, name.as_ptr(), FORMAT_DOUBLE, (&raw mut out).cast())
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                FORMAT_DOUBLE,
+                (&raw mut out).cast(),
+            )
         };
         (code >= 0).then_some(out)
     }
@@ -145,7 +156,12 @@ impl Mpv {
         let mut out: c_int = 0;
         // SAFETY: FORMAT_FLAG writes one int into `out`.
         let code = unsafe {
-            (self.api.get_property)(self.handle, name.as_ptr(), FORMAT_FLAG, (&raw mut out).cast())
+            (self.api.get_property)(
+                self.handle,
+                name.as_ptr(),
+                FORMAT_FLAG,
+                (&raw mut out).cast(),
+            )
         };
         (code >= 0).then_some(out != 0)
     }
@@ -155,7 +171,12 @@ impl Mpv {
         let mut v: c_int = value.into();
         // SAFETY: FORMAT_FLAG reads one int from `v`.
         let code = unsafe {
-            (self.api.set_property)(self.handle, cname.as_ptr(), FORMAT_FLAG, (&raw mut v).cast())
+            (self.api.set_property)(
+                self.handle,
+                cname.as_ptr(),
+                FORMAT_FLAG,
+                (&raw mut v).cast(),
+            )
         };
         self.api.check(code, name)
     }
@@ -164,14 +185,23 @@ impl Mpv {
     pub fn sw_renderer(self: &Arc<Self>) -> Result<SwRenderer> {
         let api_type = c"sw";
         let mut params = [
-            RenderParam { kind: RENDER_PARAM_API_TYPE, data: api_type.as_ptr() as *mut c_void },
-            RenderParam { kind: RENDER_PARAM_INVALID, data: ptr::null_mut() },
+            RenderParam {
+                kind: RENDER_PARAM_API_TYPE,
+                data: api_type.as_ptr() as *mut c_void,
+            },
+            RenderParam {
+                kind: RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
         ];
         let mut ctx: RenderCtx = ptr::null_mut();
         // SAFETY: params array is INVALID-terminated and lives across the call.
         let code = unsafe { (self.api.render_create)(&mut ctx, self.handle, params.as_mut_ptr()) };
         self.api.check(code, "mpv_render_context_create")?;
-        Ok(SwRenderer { mpv: self.clone(), ctx })
+        Ok(SwRenderer {
+            mpv: self.clone(),
+            ctx,
+        })
     }
 }
 
@@ -220,11 +250,26 @@ impl SwRenderer {
         let format = c"bgr0";
         let mut stride = stride;
         let mut params = [
-            RenderParam { kind: RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr().cast() },
-            RenderParam { kind: RENDER_PARAM_SW_FORMAT, data: format.as_ptr() as *mut c_void },
-            RenderParam { kind: RENDER_PARAM_SW_STRIDE, data: (&raw mut stride).cast() },
-            RenderParam { kind: RENDER_PARAM_SW_POINTER, data: buf.as_mut_ptr().cast() },
-            RenderParam { kind: RENDER_PARAM_INVALID, data: ptr::null_mut() },
+            RenderParam {
+                kind: RENDER_PARAM_SW_SIZE,
+                data: size.as_mut_ptr().cast(),
+            },
+            RenderParam {
+                kind: RENDER_PARAM_SW_FORMAT,
+                data: format.as_ptr() as *mut c_void,
+            },
+            RenderParam {
+                kind: RENDER_PARAM_SW_STRIDE,
+                data: (&raw mut stride).cast(),
+            },
+            RenderParam {
+                kind: RENDER_PARAM_SW_POINTER,
+                data: buf.as_mut_ptr().cast(),
+            },
+            RenderParam {
+                kind: RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
         ];
         // SAFETY: all pointers are valid for the duration of the call; buffer
         // size checked above.

@@ -6382,7 +6382,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
+ "image",
  "inkora-core",
+ "libloading 0.9.1",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
