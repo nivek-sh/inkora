@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/inkora-core",
+    "crates/inkora-store",
+    "crates/inkora-media",
     "crates/inkora-app",
     "spikes/s1-player",
     "spikes/s2-capture",
@@ -9,7 +11,12 @@ members = [
 ]
 # The spikes link native libraries (libmpv, libobs, whisper.cpp) that need
 # extra setup. `cargo build` / `cargo test` without `-p` only touch the app.
-default-members = ["crates/inkora-core", "crates/inkora-app"]
+default-members = [
+    "crates/inkora-core",
+    "crates/inkora-store",
+    "crates/inkora-media",
+    "crates/inkora-app",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +26,8 @@ publish = false
 
 [workspace.dependencies]
 inkora-core = { path = "crates/inkora-core" }
+inkora-store = { path = "crates/inkora-store" }
+inkora-media = { path = "crates/inkora-media" }
 
 # UI. gpui-kit pins a matching GPUI snapshot (gpui-pre) so GPUI and
 # gpui-component always agree. Move to zed-industries/gpui once it ships.
@@ -31,6 +40,14 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# `bundled` compiles SQLite (FTS5 included), so no system library is needed.
+rusqlite = { version = "0.43", features = ["bundled"] }
+dirs = "7"
+sha2 = "0.11"
+libloading = "0.9"
+raw-window-handle = "0.6"
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

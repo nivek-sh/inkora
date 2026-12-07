@@ -2,13 +2,22 @@
 
 Aplicación de escritorio que convierte una grabación de pantalla en material de estudio: graba (o importa) un video, deja notas ancladas al instante, transcribe localmente con Whisper y usa IA para encontrar lo que se *muestra* pero no se *dice*, generando resumen, guía paso a paso y demo guiada.
 
-> Estado: **fase 0 completada** (fundaciones y spikes). Ver el [plan de implementación](docs/plan-de-implementacion.md) y las decisiones en [`docs/adr/`](docs/adr/).
+> Estado: **fase 1 completada** (importar y revisar). Ver el [plan de implementación](docs/plan-de-implementacion.md) y las decisiones en [`docs/adr/`](docs/adr/).
+
+## Qué hace hoy
+
+- Importar un video o audio (botón, arrastrar a la ventana o `inkora <archivo>`), con instrucciones opcionales para la IA.
+- Reproducirlo dentro de la app (libmpv) y escribir notas tipo chat ancladas al instante en que empiezas a escribir.
+- Saltar a una nota desde el panel o desde su marca en la línea de tiempo.
+- Las sesiones quedan guardadas en SQLite; al abrir la app vuelve la última.
 
 ## Estructura
 
 ```
 crates/
-  inkora-core/   tipos de dominio: MediaTime, notas, sesiones, reloj de grabación
+  inkora-core/   tipos de dominio: MediaTime, notas, sesiones, instrucciones, reloj de grabación
+  inkora-store/  SQLite con migraciones y carpeta por sesión
+  inkora-media/  ffprobe, huella de archivos y reproductor libmpv
   inkora-app/    aplicación GPUI (binario `inkora`)
 spikes/
   s1-player/     video con audio dentro de GPUI (libmpv)
@@ -23,14 +32,21 @@ docs/
 
 - Rust (fijado en `rust-toolchain.toml`, se instala solo con rustup)
 - Visual Studio 2022 Build Tools con el workload de C++
-- Para los spikes: CMake, LLVM/clang, FFmpeg en el `PATH`
+- Binarios nativos en `vendor/` (no se versionan):
+  - `vendor/mpv/libmpv-2.dll`: build de libmpv para Windows x86_64 (por ejemplo, `mpv-dev-x86_64-*.7z` de shinchiro).
+  - `vendor/ffmpeg/ffprobe.exe` y `ffmpeg.exe`, o tenerlos en el `PATH`.
+  - También se pueden indicar con `INKORA_LIBMPV`, `INKORA_FFPROBE` e `INKORA_FFMPEG`.
+- Para los spikes: CMake, LLVM/clang.
 
 ## Ejecutar
 
 ```sh
-cargo run            # la app (inkora-core + inkora-app son los miembros por defecto)
+cargo run                          # la app
+cargo run -- ruta/al/video.mp4     # abre el formulario de importación
 cargo test
 ```
+
+Los datos se guardan en `%APPDATA%\Inkora` (`inkora.db` y `sessions\<id>\`). Para probar sin tocarlos, define `INKORA_DATA_DIR` con otra carpeta.
 
 Los spikes enlazan bibliotecas nativas y se compilan aparte; cada uno documenta su preparación en su `main.rs` y en `docs/adr/`.
 

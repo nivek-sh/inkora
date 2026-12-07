@@ -1,107 +1,208 @@
+use std::path::PathBuf;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, FontWeight, IntoElement, Render, ScrollHandle, Subscription, Task, Window,
-    black, div, px, relative, white,
+    Context, Entity, ExternalPaths, FontWeight, IntoElement, PathPromptOptions, Render,
+    SharedString, Subscription, Window, div, px,
 };
-use inkora_core::{MediaTime, Note, NoteOrigin, insert_sorted};
+use inkora_core::SessionId;
+use inkora_store::SessionSummary;
 
-use crate::clock::{PlaybackClock, TICK};
+use crate::SharedStore;
+use crate::import::{ImportEvent, ImportForm};
+use crate::session_view::{SessionEvent, SessionView};
 
-/// Length of the placeholder timeline until a real video is loaded.
-const DEMO_DURATION: MediaTime = MediaTime::from_millis(10 * 60 * 1000);
+enum Main {
+    Welcome,
+    Import(Entity<ImportForm>),
+    Session(Entity<SessionView>),
+}
 
-/// Main window: sessions on the left, player and timeline in the middle,
-/// time-anchored notes on the right.
+/// Main window: the session list on the left and, on the right, the import
+/// form or the open session.
 pub struct Workspace {
-    clock: PlaybackClock,
-    notes: Vec<Note>,
-    note_input: Entity<TextareaState>,
-    notes_scroll: ScrollHandle,
-    ticker: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    store: SharedStore,
+    sessions: Vec<SessionSummary>,
+    main: Main,
+    error: Option<SharedString>,
+    _main_subscription: Option<Subscription>,
 }
 
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Chat-style composer: grows with the text, Enter saves, Shift+Enter breaks the line.
-        let note_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .submit_on_enter(true)
-                .placeholder("Escribe una nota…")
-        });
-
-        let subscription = cx.subscribe_in(
-            &note_input,
-            window,
-            |this, input, event: &InputEvent, window, cx| {
-                // Shift+Enter also emits PressEnter after inserting the line break.
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.submit_note(input, window, cx);
-                }
-            },
-        );
-
-        Self {
-            clock: PlaybackClock::new(),
-            notes: Vec::new(),
-            note_input,
-            notes_scroll: ScrollHandle::new(),
-            ticker: None,
-            _subscriptions: vec![subscription],
-        }
-    }
-
-    fn submit_note(
-        &mut self,
-        input: &Entity<TextareaState>,
+    /// `import` (a path given on the command line) opens the import form;
+    /// otherwise the most recent session is reopened.
+    pub fn new(
+        store: SharedStore,
+        import: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let text = input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+    ) -> Self {
+        let mut this = Self {
+            store,
+            sessions: Vec::new(),
+            main: Main::Welcome,
+            error: None,
+            _main_subscription: None,
+        };
+        this.refresh_sessions();
+        if let Some(path) = import {
+            this.start_import(path, window, cx);
+        } else if let Some(first) = this.sessions.first().map(|s| s.id) {
+            this.open_session(first, window, cx);
+        }
+        this
+    }
+
+    fn refresh_sessions(&mut self) {
+        match self.store.borrow().list_sessions() {
+            Ok(list) => self.sessions = list,
+            Err(e) => self.error = Some(format!("No se pudo leer las sesiones: {e}").into()),
+        }
+    }
+
+    fn active_session(&self, cx: &Context<Self>) -> Option<SessionId> {
+        match &self.main {
+            Main::Session(view) => Some(view.read(cx).session().id),
+            _ => None,
+        }
+    }
+
+    fn set_main(&mut self, main: Main, subscription: Option<Subscription>, cx: &mut Context<Self>) {
+        // The native video window must disappear now, not when GPUI drops the view.
+        if let Main::Session(view) = &self.main {
+            view.update(cx, |view, _| view.shutdown());
+        }
+        self.main = main;
+        self._main_subscription = subscription;
+        cx.notify();
+    }
+
+    fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Importar video".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                this.update_in(cx, |this, window, cx| this.start_import(path, window, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_import(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.error = Some(format!("No es un archivo: {}", path.display()).into());
+            cx.notify();
             return;
         }
-        // The note belongs to the instant the user started writing about;
-        // using the moment Enter is pressed is good enough for now.
-        let note = Note::new(self.clock.position(), text, NoteOrigin::Review);
-        let t = note.t;
-        insert_sorted(&mut self.notes, note);
-        // Bring the new note into view; same-time notes keep insertion order,
-        // so it is the last one at or before `t`.
-        let idx = self.notes.partition_point(|n| n.t <= t) - 1;
-        self.notes_scroll.scroll_to_item(idx);
-        input.update(cx, |state, cx| state.set_value("", window, cx));
-        cx.notify();
+        self.error = None;
+        let store = self.store.clone();
+        let form = cx.new(|cx| ImportForm::new(store, path, window, cx));
+        let sub = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            ImportEvent::Imported(id) => {
+                this.refresh_sessions();
+                this.open_session(*id, window, cx);
+            }
+            ImportEvent::Cancelled => this.back_to_last(window, cx),
+        });
+        window.set_window_title("Inkora · Importar");
+        self.set_main(Main::Import(form), Some(sub), cx);
     }
 
-    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        self.clock.toggle();
-        if self.clock.is_playing() {
-            self.ticker = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(TICK).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            }));
-        } else {
-            self.ticker = None;
+    /// After cancelling an import: the most recent session, or the welcome.
+    fn back_to_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.sessions.first().map(|s| s.id) {
+            Some(id) => self.open_session(id, window, cx),
+            None => {
+                window.set_window_title("Inkora");
+                self.set_main(Main::Welcome, None, cx);
+            }
         }
-        cx.notify();
     }
 
-    fn seek(&mut self, t: MediaTime, cx: &mut Context<Self>) {
-        self.clock.seek(t.min(DEMO_DURATION));
-        cx.notify();
+    fn open_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self.store.borrow().session(id);
+        let session = match loaded {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                self.error = Some("La sesión ya no existe.".into());
+                self.refresh_sessions();
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.error = Some(format!("No se pudo abrir la sesión: {e}").into());
+                cx.notify();
+                return;
+            }
+        };
+        self.error = None;
+        // Close the current player first so two never play at once.
+        self.set_main(Main::Welcome, None, cx);
+        window.set_window_title(&format!("Inkora · {}", session.title));
+        let store = self.store.clone();
+        let view = cx.new(|cx| SessionView::new(store, session, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            SessionEvent::Changed => {
+                this.refresh_sessions();
+                cx.notify();
+            }
+            SessionEvent::Deleted => {
+                this.refresh_sessions();
+                this.back_to_last(window, cx);
+            }
+        });
+        self.refresh_sessions();
+        self.set_main(Main::Session(view), Some(sub), cx);
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let active = self.active_session(cx);
+        let rows = self.sessions.iter().enumerate().map(|(i, s)| {
+            let id = s.id;
+            let is_active = active == Some(id);
+            let mut meta = Vec::new();
+            if let Some(d) = s.duration {
+                meta.push(d.to_string());
+            }
+            meta.push(match s.note_count {
+                1 => "1 nota".to_string(),
+                n => format!("{n} notas"),
+            });
+            v_flex()
+                .id(("session", i))
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(is_active, |el| el.bg(theme.sidebar_accent))
+                .when(!is_active, |el| el.hover(|s| s.bg(theme.muted)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.active_session(cx) != Some(id) {
+                        this.open_session(id, window, cx);
+                    }
+                }))
+                .child(div().truncate().text_sm().child(s.title.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(meta.join(" · ")),
+                )
+        });
+
         v_flex()
             .w(px(240.))
             .h_full()
@@ -119,16 +220,15 @@ impl Workspace {
             )
             .child(
                 Button::new("record")
-                    .primary()
                     .label("Grabar")
                     .disabled(true)
                     .tooltip("Grabación con libobs: fase 4"),
             )
             .child(
                 Button::new("import")
+                    .primary()
                     .label("Importar video")
-                    .disabled(true)
-                    .tooltip("Importar y revisar: fase 1"),
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
             )
             .child(
                 div()
@@ -138,213 +238,85 @@ impl Workspace {
                     .child("SESIONES"),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Todavía no hay sesiones."),
-            )
-    }
-
-    fn render_player(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let position = self.clock.position().min(DEMO_DURATION);
-        let progress = position.as_millis() as f32 / DEMO_DURATION.as_millis() as f32;
-
-        let markers = self.notes.iter().enumerate().map(|(i, note)| {
-            let t = note.t;
-            let left = note.t.as_millis() as f32 / DEMO_DURATION.as_millis() as f32;
-            div()
-                .id(("marker", i))
-                .absolute()
-                .top_0()
-                .left(relative(left.min(1.0)))
-                .w(px(4.))
-                .h_full()
-                .bg(theme.warning)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.seek(t, cx)))
-        });
-
-        v_flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .child(
                 v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .bg(black())
-                    .text_color(white())
-                    .child(div().text_3xl().child(position.to_string()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .opacity(0.6)
-                            .child("Reproductor pendiente del spike S1"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .relative()
-                            .h(px(12.))
-                            .w_full()
-                            .rounded_sm()
-                            .bg(theme.muted)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .h_full()
-                                    .w(relative(progress))
-                                    .rounded_sm()
-                                    .bg(theme.primary),
-                            )
-                            .children(markers),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("back")
-                                    .label("−5 s")
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clock.skip(-5_000);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("play")
-                                    .primary()
-                                    .label(if self.clock.is_playing() {
-                                        "Pausa"
-                                    } else {
-                                        "Reproducir"
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_playback(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("fwd")
-                                    .label("+5 s")
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clock.skip(5_000);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .ml_2()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{position} / {DEMO_DURATION}")),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_notes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        // Chat bubbles: the timestamp jumps to the instant, the text wraps to
-        // the panel width and keeps the user's line breaks.
-        let rows = self.notes.iter().enumerate().map(|(i, note)| {
-            let t = note.t;
-            v_flex()
-                .w_full()
-                .items_start()
-                .gap_1()
-                .py_1()
-                .child(
-                    Button::new(("note-t", i))
-                        .label(note.t.to_string())
-                        .ghost()
-                        .xsmall()
-                        .tooltip("Ir a este instante")
-                        .on_click(cx.listener(move |this, _, _, cx| this.seek(t, cx))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.muted)
-                        .text_sm()
-                        .child(note.text.clone()),
-                )
-        });
-
-        v_flex()
-            .w(px(340.))
-            .h_full()
-            .flex_none()
-            .border_l_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .p_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Notas"),
-            )
-            .child(
-                v_flex()
-                    .id("notes")
+                    .id("sessions")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.notes_scroll)
-                    .px_3()
-                    .py_2()
-                    .when(self.notes.is_empty(), |list| {
-                        list.child(
+                    .gap_1()
+                    .when(self.sessions.is_empty(), |el| {
+                        el.child(
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Las notas quedan ancladas al instante del video."),
+                                .child("Todavía no hay sesiones."),
                         )
                     })
                     .children(rows),
             )
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
             .child(
-                v_flex()
-                    .gap_1()
-                    .p_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(Textarea::new(&self.note_input))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Enter guarda · Shift+Enter nueva línea"),
-                    ),
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Importa un video para empezar"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Usa «Importar video» o arrastra el archivo a esta ventana."),
             )
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let main = match &self.main {
+            Main::Welcome => self.render_welcome(cx).into_any_element(),
+            Main::Import(form) => form.clone().into_any_element(),
+            Main::Session(view) => view.clone().into_any_element(),
+        };
+        let sidebar = self.render_sidebar(cx);
+        let theme = cx.theme();
+        let drop_target = theme.drop_target;
+
+        div()
+            .id("workspace")
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_sidebar(cx))
-            .child(self.render_player(cx))
-            .child(self.render_notes(cx))
+            .flex()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_target))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = paths.paths().first() {
+                    this.start_import(path.clone(), window, cx);
+                }
+            }))
+            .child(sidebar)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .children(self.error.clone().map(|e| {
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .bg(theme.danger)
+                            .text_color(theme.danger_foreground)
+                            .child(e)
+                    }))
+                    .child(div().flex_1().min_h_0().child(main)),
+            )
     }
 }

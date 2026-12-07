@@ -11,10 +11,10 @@ gpui-kit.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-libloading = "0.9"
+libloading.workspace = true
 # Same versions GPUI uses, so RenderImage frames and window handles line up.
 image = { version = "0.25", default-features = false }
-raw-window-handle = "0.6"
+raw-window-handle.workspace = true
 
 [lints]
 workspace = true

@@ -27,7 +27,7 @@ jobs:
 
       # Spikes need native SDKs (libmpv, libobs, whisper.cpp) and are built locally.
       - name: Clippy
-        run: cargo clippy -p inkora-core -p inkora-app --all-targets -- -D warnings
+        run: cargo clippy -p inkora-core -p inkora-store -p inkora-media -p inkora-app --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test -p inkora-core -p inkora-app
+        run: cargo test -p inkora-core -p inkora-store -p inkora-media -p inkora-app

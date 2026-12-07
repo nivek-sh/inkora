@@ -5,12 +5,16 @@
 //! position in the media file. That single key keeps a session linked
 //! together when results are regenerated with another model.
 
+mod brief;
+mod media;
 mod note;
 mod recording_clock;
 mod session;
 mod time;
 
+pub use brief::{Brief, BriefId, normalize_brief_text};
+pub use media::{MediaInfo, MediaTrack, TrackKind};
 pub use note::{Note, NoteId, NoteKind, NoteOrigin, insert_sorted};
 pub use recording_clock::RecordingClock;
-pub use session::{Session, SessionId, SessionSource};
+pub use session::{MediaRef, Session, SessionId, SessionSource, Timestamp};
 pub use time::{MediaTime, ParseMediaTimeError};

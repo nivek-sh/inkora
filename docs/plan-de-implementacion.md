@@ -246,6 +246,14 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 **Salida:** importo un video, escribo tres notas mientras se reproduce, cierro la app, la reabro y cada nota me lleva a su instante.
 
+**Estado (2026-12-06):** completada. Criterio de salida comprobado en la app (importar, tres notas durante la reproducción, cerrar, reabrir y saltar a cada nota).
+- Crates nuevos: `inkora-store` (SQLite con migraciones por `user_version`; tablas `sessions`, `media_tracks`, `notes`, `session_briefs`, `brief_templates`) e `inkora-media` (ffprobe, huella del archivo, reproductor libmpv en ventana hija).
+- La nota se ancla al instante en que se **empieza a escribir**, no al pulsar Enter.
+- Clic en la línea de tiempo para saltar, con imán a las marcas de notas.
+- Archivo movido o borrado: la sesión lo indica y permite buscarlo; si el tamaño o la huella no coinciden, avisa.
+- `inkora <video>` abre el formulario de importación.
+- Sin ffprobe se puede importar igual y la duración la da el reproductor.
+
 ### Fase 2 — Transcripción local
 
 - Extracción de audio, gestión y descarga de modelos Whisper, transcripción en segundo plano con progreso.
@@ -325,5 +333,5 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 2. **Hardware mínimo** (GPU, RAM) para fijar el modelo Whisper y el modelo local por defecto.
 3. **Primer proveedor en la nube** para la fase 3.
 4. **Idiomas**: español como principal; confirmar si los resultados deben poder generarse en otro idioma que el del video.
-5. **Importar: copiar o referenciar** el archivo original por defecto.
+5. **Importar: copiar o referenciar** el archivo original por defecto. Fase 1: se **referencia** siempre, con tamaño y huella (SHA-256 del tamaño + primer y último MiB). Falta decidir si se ofrece copiar.
 6. **Exportar DOCX**: generarlo en Rust (por ejemplo `docx-rs`) o convertir el Markdown con Pandoc empaquetado.

@@ -39,6 +39,42 @@ pub enum NoteOrigin {
     Review,
 }
 
+impl NoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Marker => "marker",
+            Self::Question => "question",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "note" => Some(Self::Note),
+            "marker" => Some(Self::Marker),
+            "question" => Some(Self::Question),
+            _ => None,
+        }
+    }
+}
+
+impl NoteOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "live" => Some(Self::Live),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: NoteId,
