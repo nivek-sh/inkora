@@ -1,10 +1,12 @@
 // Release builds are GUI apps: no console window behind them.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_panel;
 mod child_window;
 mod import;
 mod jobs;
 mod session_view;
+mod settings_view;
 mod transcript_panel;
 mod win;
 mod workspace;

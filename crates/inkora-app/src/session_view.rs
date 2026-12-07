@@ -22,6 +22,7 @@ use inkora_core::{
 use inkora_media::{Player, PlayerEvent, PlayerState};
 
 use crate::SharedStore;
+use crate::ai_panel::{AiPanel, AiPanelEvent};
 use crate::child_window::ChildWindow;
 use crate::jobs::{JobState, Jobs};
 use crate::transcript_panel::{TranscriptEvent, TranscriptPanel};
@@ -35,12 +36,14 @@ pub enum SessionEvent {
     /// Something shown in the session list changed (notes, duration).
     Changed,
     Deleted,
+    OpenSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Notes,
     Transcript,
+    Ai,
 }
 
 enum MediaStatus {
@@ -72,6 +75,7 @@ pub struct SessionView {
     tab: Tab,
     jobs: Entity<Jobs>,
     transcript: Entity<TranscriptPanel>,
+    ai: Entity<AiPanel>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     error: Option<SharedString>,
     _poll: Task<()>,
@@ -129,8 +133,19 @@ impl SessionView {
 
         let transcript =
             cx.new(|cx| TranscriptPanel::new(store.clone(), jobs.clone(), session.id, window, cx));
-        // Sessions already transcribed open on the transcript.
-        let tab = if transcript.read(cx).has_transcript() {
+        let ai = cx.new(|cx| {
+            AiPanel::new(
+                store.clone(),
+                jobs.clone(),
+                session.id,
+                &session.media.path,
+                cx,
+            )
+        });
+        // Sessions open on the furthest along: AI results, then transcript.
+        let tab = if ai.read(cx).has_outputs() {
+            Tab::Ai
+        } else if transcript.read(cx).has_transcript() {
             Tab::Transcript
         } else {
             Tab::Notes
@@ -163,6 +178,12 @@ impl SessionView {
                 },
             ),
         );
+        subscriptions.push(
+            cx.subscribe(&ai, |this, _, event: &AiPanelEvent, cx| match event {
+                AiPanelEvent::Seek(t) => this.seek(*t, cx),
+                AiPanelEvent::OpenSettings => cx.emit(SessionEvent::OpenSettings),
+            }),
+        );
 
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -193,6 +214,7 @@ impl SessionView {
             tab,
             jobs: jobs.clone(),
             transcript,
+            ai,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             error,
             _poll: poll,
@@ -382,6 +404,8 @@ impl SessionView {
                     None => "Sin instrucciones".into(),
                 });
                 self.brief = brief;
+                // New instructions get their own plan.
+                self.ai.update(cx, |ai, cx| ai.reload(cx));
             }
             Err(e) => self.error = Some(format!("No se pudieron guardar: {e}").into()),
         }
@@ -903,6 +927,10 @@ impl SessionView {
             Some(badge) => format!("Transcripción · {badge}"),
             None => "Transcripción".into(),
         };
+        let ai_label = match self.ai_badge(cx) {
+            Some(badge) => format!("IA · {badge}"),
+            None => "IA".into(),
+        };
         h_flex()
             .gap_1()
             .px_2()
@@ -921,13 +949,18 @@ impl SessionView {
                 Tab::Transcript,
                 self.tab,
             ))
+            .child(tab("tab-ai", ai_label, Tab::Ai, self.tab))
     }
 
     fn jobs_badge(&self, cx: &App) -> Option<String> {
-        match self.jobs.read(cx).state(self.session.id)? {
-            JobState::Queued => Some("en cola".into()),
-            JobState::Running { fraction, .. } => Some(format!("{:.0} %", fraction * 100.0)),
-            _ => None,
+        badge(self.jobs.read(cx).state(self.session.id)?)
+    }
+
+    fn ai_badge(&self, cx: &App) -> Option<String> {
+        match self.jobs.read(cx).analysis(self.session.id)? {
+            JobState::Paused { .. } => Some("en pausa".into()),
+            JobState::Waiting(_) => Some("te espera".into()),
+            other => badge(other),
         }
     }
 
@@ -940,6 +973,11 @@ impl SessionView {
                 .flex_1()
                 .min_h_0()
                 .child(self.transcript.clone())
+                .into_any_element(),
+            Tab::Ai => div()
+                .flex_1()
+                .min_h_0()
+                .child(self.ai.clone())
                 .into_any_element(),
         };
         let theme = cx.theme();
@@ -969,5 +1007,14 @@ impl Render for SessionView {
                     .child(self.render_controls(cx)),
             )
             .child(self.render_side(cx))
+    }
+}
+
+/// Progress of a running or queued job, for the tab labels.
+fn badge(state: &JobState) -> Option<String> {
+    match state {
+        JobState::Queued => Some("en cola".into()),
+        JobState::Running { fraction, .. } => Some(format!("{:.0} %", fraction * 100.0)),
+        _ => None,
     }
 }

@@ -31,8 +31,8 @@ jobs:
       # Spikes need native SDKs (libmpv, libobs) and are built locally. whisper.cpp
       # (inkora-transcribe) builds on CPU with the runner's CMake and LLVM.
       - name: Clippy
-        run: cargo clippy -p inkora-core -p inkora-store -p inkora-media -p inkora-transcribe -p inkora-pipeline -p inkora-app --all-targets -- -D warnings
+        run: cargo clippy -p inkora-core -p inkora-store -p inkora-media -p inkora-transcribe -p inkora-ai -p inkora-vision -p inkora-export -p inkora-pipeline -p inkora-app --all-targets -- -D warnings
 
       # Tests that need ffmpeg, a Whisper model or sample media are #[ignore]d.
       - name: Test
-        run: cargo test -p inkora-core -p inkora-store -p inkora-media -p inkora-transcribe -p inkora-pipeline -p inkora-app
+        run: cargo test -p inkora-core -p inkora-store -p inkora-media -p inkora-transcribe -p inkora-ai -p inkora-vision -p inkora-export -p inkora-pipeline -p inkora-app

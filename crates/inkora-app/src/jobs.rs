@@ -351,6 +351,11 @@ impl Jobs {
         self.pipeline = None;
     }
 
+    /// Folder of the session's own files (screenshots, work files).
+    pub fn session_dir(&self, session: SessionId) -> PathBuf {
+        self.root.join("sessions").join(session.to_string())
+    }
+
     pub fn model_status(&self) -> ModelStatus {
         inkora_pipeline::model_status(&self.root)
     }

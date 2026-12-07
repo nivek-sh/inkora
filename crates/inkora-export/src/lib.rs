@@ -161,15 +161,15 @@ pub fn map_document(title: &str, m: &SessionMap) -> Document {
 // ----- inline formatting ---------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-struct Span {
-    text: String,
-    bold: bool,
-    italic: bool,
-    code: bool,
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
 }
 
 /// `**bold**`, `*italic*` and `` `code` `` in a line of text.
-fn spans(text: &str) -> Vec<Span> {
+pub fn spans(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
     let (mut bold, mut italic, mut code) = (false, false, false);
     let mut current = String::new();

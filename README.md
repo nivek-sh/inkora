@@ -2,7 +2,7 @@
 
 Aplicación de escritorio que convierte una grabación de pantalla en material de estudio: graba (o importa) un video, deja notas ancladas al instante, transcribe localmente con Whisper y usa IA para encontrar lo que se *muestra* pero no se *dice*, generando resumen, guía paso a paso y demo guiada.
 
-> Estado: **fase 2 completada** (transcripción local). Ver el [plan de implementación](docs/plan-de-implementacion.md) y las decisiones en [`docs/adr/`](docs/adr/).
+> Estado: **fase 3 casi completa** (análisis con IA). Lo que falta está en el [plan de implementación](docs/plan-de-implementacion.md); las decisiones, en [`docs/adr/`](docs/adr/).
 
 ## Qué hace hoy
 
@@ -13,6 +13,14 @@ Aplicación de escritorio que convierte una grabación de pantalla en material d
 - Panel de transcripción que sigue al reproductor; clic en una línea para saltar.
 - Búsqueda en la transcripción y las notas (sin distinguir tildes ni mayúsculas).
 - Las sesiones quedan guardadas en SQLite; al abrir la app vuelve la última.
+- Analizar la sesión con IA en segundo plano (pestaña *IA*):
+  - capítulos y momentos clave;
+  - una captura de pantalla de cada cambio, leída con el OCR de Windows y con el elemento marcado;
+  - resumen y guía paso a paso con capturas y tiempos que saltan en el video;
+  - salidas que pidan tus instrucciones, incluido el texto literal de un documento recorrido con scroll.
+  - Antes de seguir tus instrucciones te muestra cómo las entendió para que lo confirmes.
+- La IA puede ser tu suscripción sin API key (Claude Code, Codex, OpenCode u Antigravity, con el programa instalado y la sesión iniciada), una API (Anthropic u otra compatible con OpenAI) o un modelo local. Se configura en *Ajustes de IA*. Si se acaba el cupo, el análisis se pausa y sigue solo cuando se renueva.
+- Exportar cada resultado a Markdown, HTML autocontenido o Word.
 
 ## Estructura
 
@@ -22,7 +30,10 @@ crates/
   inkora-store/  SQLite con migraciones y carpeta por sesión
   inkora-media/  ffprobe, ffmpeg (audio), huella de archivos y reproductor libmpv
   inkora-transcribe/  whisper.cpp: modelos (descarga verificada), bloques y motor
-  inkora-pipeline/    cola de trabajos en segundo plano, reanudable
+  inkora-ai/     proveedores de IA: agentes con suscripción (CLIs), OpenAI-compatible y Anthropic
+  inkora-vision/ cambios en pantalla, OCR de Windows, marcado y reconstrucción de texto desplazado
+  inkora-export/ Markdown, HTML y DOCX con enlaces al instante
+  inkora-pipeline/    cola de trabajos en segundo plano (transcripción y análisis), reanudable; prompts/
   inkora-app/    aplicación GPUI (binario `inkora`)
 spikes/
   s1-player/     video con audio dentro de GPUI (libmpv)

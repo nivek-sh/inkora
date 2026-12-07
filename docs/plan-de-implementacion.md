@@ -74,14 +74,14 @@ inkora/
 │  ├─ inkora-vision/          # selección de fotogramas, phash, OCR, recortes
 │  ├─ inkora-ai/              # trait Provider + adaptadores
 │  ├─ inkora-pipeline/        # grafo de etapas, reanudación, caché
-│  └─ inkora-export/          # Markdown, HTML autocontenido, PDF (más tarde)
-├─ prompts/                   # plantillas versionadas (resumen, momentos, pasos…)
+│  └─ inkora-export/          # Markdown, HTML autocontenido, DOCX (PDF más tarde)
+├─ crates/inkora-pipeline/prompts/  # plantillas versionadas (plan, mapa, visión, resumen, guía…)
 ├─ xtask/                     # descarga de deps (OBS, FFmpeg, modelos), empaquetado
 ├─ tests/fixtures/            # videos cortos generados con ffmpeg
 └─ docs/
 ```
 
-La regla de dependencias: `inkora-core` no depende de nada del proyecto. La UI solo habla con `pipeline`, `store`, `capture` y `media`. Los proveedores de IA no conocen la UI.
+La regla de dependencias: `inkora-core` no depende de nada del proyecto. La UI habla con `pipeline`, `store`, `capture`, `media` y `export`, y con `ai` solo para los ajustes (detección, inicio de sesión, claves y prueba de conexión). Los proveedores de IA no conocen la UI.
 
 ### Carpeta de una sesión
 
@@ -89,9 +89,8 @@ La regla de dependencias: `inkora-core` no depende de nada del proyecto. La UI s
 %APPDATA%\Inkora\sessions\<uuid>\
 ├─ media.mkv / media.mp4      # original importado (o referencia) o grabación
 ├─ audio.wav                  # 16 kHz mono para Whisper (por pista si hay varias)
-├─ frames\<t_ms>.jpg          # fotogramas candidatos y seleccionados
-├─ crops\                     # recortes y anotaciones para la guía
-└─ exports\
+├─ frames\<t_ms>.jpg          # capturas de los momentos; <t_ms>-marcado.jpg con el elemento resaltado
+└─ work\                      # índice visual, estado de reanudación y carpetas de trabajo de la IA
 ```
 
 Al importar, el usuario elige entre **copiar** el archivo o **referenciarlo** (por defecto referenciar si pesa más de cierto umbral, guardando hash y tamaño para detectar cambios).
@@ -375,6 +374,43 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 1. El locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
 2. Un video recorre con scroll un documento Word de 3 páginas con títulos, viñetas y una tabla. Con las instrucciones del ejemplo de la sección 1, Inkora reconstruye el documento con al menos un 98 % de caracteres correctos, la misma estructura, sin párrafos inventados y con los huecos marcados.
 3. Sin ninguna API key configurada, el caso 1 sale igual con cada uno de los cuatro agentes con suscripción (Claude Code, Codex, OpenCode Go y Antigravity) y con un modelo local por el adaptador OpenAI-compatible. Ninguno deja archivos en el directorio de trabajo ni entradas en el historial del agente.
+
+**Estado (2026-12-07):** casi completa. Hecho:
+
+- **Proveedores (`inkora-ai`):** los cuatro agentes con suscripción, OpenAI-compatible y Anthropic.
+  - Los `.cmd` de npm se ejecutan directamente (`node script.js` o el `.exe`), sin `cmd.exe`, que fallaba con un `PATH` largo y alteraba los argumentos.
+- **Análisis en segundo plano (`inkora-pipeline`):** una etapa *analyze* en la misma cola que la transcripción.
+  - Si la transcripción falta, se encola antes.
+  - Un límite de cupo pausa la etapa hasta la hora de reinicio. Si falta el proveedor o la sesión, queda esperando al usuario.
+  - Pasos, reanudables: cambios en pantalla (fracción de píxeles sobre miniaturas de 128×72), plan de las instrucciones con confirmación, capítulos y momentos, una captura antes y otra después de cada momento con OCR de Windows y el elemento marcado en rojo, resumen, guía y salidas personalizadas o literales.
+  - Las plantillas están en `crates/inkora-pipeline/prompts/`.
+- **Exportación (`inkora-export`):** Markdown con carpeta de capturas, HTML autocontenido (tema claro y oscuro) y DOCX, con enlaces `inkora://sesion/<id>?t=<ms>` a cada instante.
+- **App:**
+  - Pestaña *IA* con estado y controles (analizar, detener, reintentar, volver a analizar), tarjeta para confirmar el plan, selector de salidas y documento con capturas y tiempos que saltan en el video.
+  - Pantalla *Ajustes de IA*: detección de los CLIs con versión y sesión, *Iniciar sesión*, modelo (con la lista del proveedor), esfuerzo, URL y clave, *Probar conexión*, rol de texto o capturas, modo solo local e idioma del OCR.
+
+Criterios de salida:
+
+1. Cumplido con la prueba de extremo a extremo (`crates/inkora-pipeline/tests/analysis.rs`, video de `scripts/fixtures/cambio-opcion.mjs`). Los cuatro agentes nombran «Frecuencia de copia · Cada hora», marcan la captura y enlazan al instante del cambio:
+
+   | Agente | Tiempo |
+   |---|---|
+   | Claude Code (sonnet) | ~30 s |
+   | Codex | 35 s |
+   | OpenCode Go | 71 s |
+   | Antigravity | 93 s |
+
+   En la app, la guía se ve con la captura marcada y el tiempo salta en el video.
+2. Comprobado con un documento sintético de 3 páginas desplazado con scroll (`scripts/fixtures/documento-desplazado.mjs`): 99,96 % de caracteres correctos, 29 de 29 párrafos y huecos marcados cuando el paso es demasiado grande.
+3. Cumplido para los cuatro agentes, sin API key.
+
+Pendiente:
+
+- **Criterio 2 con un video real:** grabar un documento de Word real con una tabla. El documento sintético no tiene tablas.
+- **Criterio 3 con un modelo local:** probarlo por el adaptador OpenAI-compatible. Falta Ollama o LM Studio en el equipo de desarrollo.
+- **Cupos en Ajustes:** mostrar los cupos restantes.
+- **Historial de los agentes:** comprobar a mano que no quedan entradas. Por diseño no deberían: `--no-session-persistence`, `--ephemeral`, la sesión de OpenCode se borra y se comprueba el directorio de Antigravity.
+- **Enlaces `inkora://`:** registrar el protocolo en Windows para que abran la app.
 
 ### Fase 4 — Grabar dentro de Inkora
 

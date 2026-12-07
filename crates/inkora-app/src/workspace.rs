@@ -14,12 +14,15 @@ use crate::SharedStore;
 use crate::import::{ImportEvent, ImportForm};
 use crate::jobs::{JobState, Jobs, JobsEvent, list_badge};
 use crate::session_view::{SessionEvent, SessionView};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::win::{self, Taskbar};
 
 enum Main {
     Welcome,
     Import(Entity<ImportForm>),
     Session(Entity<SessionView>),
+    /// AI settings, and the session to go back to.
+    Settings(Entity<SettingsView>, Option<SessionId>),
 }
 
 /// Main window: the session list on the left and, on the right, the import
@@ -94,6 +97,7 @@ impl Workspace {
     fn active_session(&self, cx: &Context<Self>) -> Option<SessionId> {
         match &self.main {
             Main::Session(view) => Some(view.read(cx).session().id),
+            Main::Settings(_, back) => *back,
             _ => None,
         }
     }
@@ -163,6 +167,25 @@ impl Workspace {
         }
     }
 
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self.active_session(cx);
+        window.set_window_title("Inkora · Ajustes de IA");
+        let store = self.store.clone();
+        let jobs = self.jobs.clone();
+        let view = cx.new(|cx| SettingsView::new(store, jobs, window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event, window, cx| match event {
+                SettingsEvent::Close => match back {
+                    Some(id) => this.open_session(id, window, cx),
+                    None => this.back_to_last(window, cx),
+                },
+            },
+        );
+        self.set_main(Main::Settings(view, back), Some(sub), cx);
+    }
+
     fn open_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         let loaded = self.store.borrow().session(id);
         let session = match loaded {
@@ -195,6 +218,7 @@ impl Workspace {
                 this.refresh_sessions();
                 this.back_to_last(window, cx);
             }
+            SessionEvent::OpenSettings => this.open_settings(window, cx),
         });
         self.refresh_sessions();
         self.set_main(Main::Session(view), Some(sub), cx);
@@ -284,6 +308,12 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
             )
             .child(
+                Button::new("ai-settings")
+                    .ghost()
+                    .label("Ajustes de IA")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+            .child(
                 div()
                     .mt_4()
                     .text_xs()
@@ -337,6 +367,7 @@ impl Render for Workspace {
             Main::Welcome => self.render_welcome(cx).into_any_element(),
             Main::Import(form) => form.clone().into_any_element(),
             Main::Session(view) => view.clone().into_any_element(),
+            Main::Settings(view, _) => view.clone().into_any_element(),
         };
         let sidebar = self.render_sidebar(cx);
         let theme = cx.theme();
@@ -387,10 +418,10 @@ fn confirm_close_while_working(
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Hay una transcripción en curso",
+            "Hay trabajo en segundo plano",
             Some(
-                "Si cierras Inkora se detiene y continúa donde quedó la próxima vez que lo \
-                 abras. Minimizado sigue trabajando.",
+                "Si cierras Inkora, la transcripción o el análisis se detiene y continúa \
+                 donde quedó la próxima vez que lo abras. Minimizado sigue trabajando.",
             ),
             &["Minimizar", "Cerrar de todos modos", "Cancelar"],
             cx,
