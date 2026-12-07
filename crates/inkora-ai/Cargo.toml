@@ -1,0 +1,23 @@
+[package]
+name = "inkora-ai"
+description = "Inkora AI providers: local and API models, and subscription agents (Claude Code, Codex, OpenCode, Antigravity) driven through their official CLIs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+keyring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

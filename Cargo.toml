@@ -6,6 +6,7 @@ members = [
     "crates/inkora-media",
     "crates/inkora-transcribe",
     "crates/inkora-pipeline",
+    "crates/inkora-ai",
     "crates/inkora-app",
     "spikes/s1-player",
     "spikes/s2-capture",
@@ -20,6 +21,7 @@ default-members = [
     "crates/inkora-media",
     "crates/inkora-transcribe",
     "crates/inkora-pipeline",
+    "crates/inkora-ai",
     "crates/inkora-app",
 ]
 
@@ -35,6 +37,7 @@ inkora-store = { path = "crates/inkora-store" }
 inkora-media = { path = "crates/inkora-media" }
 inkora-transcribe = { path = "crates/inkora-transcribe" }
 inkora-pipeline = { path = "crates/inkora-pipeline" }
+inkora-ai = { path = "crates/inkora-ai" }
 
 # UI. gpui-kit pins a matching GPUI snapshot (gpui-pre) so GPUI and
 # gpui-component always agree. Move to zed-industries/gpui once it ships.
@@ -57,6 +60,9 @@ raw-window-handle = "0.6"
 tempfile = "3"
 # Native TLS (SChannel on Windows): no C crypto library to build.
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+base64 = "0.22"
+# API keys live in the Windows Credential Manager, never in SQLite.
+keyring = { version = "3", features = ["windows-native"] }
 # Pinned: ADR 0003 measured this version. `tracing_backend` routes whisper.cpp logs.
 whisper-rs = { version = "=0.16.0", features = ["tracing_backend"] }
 
