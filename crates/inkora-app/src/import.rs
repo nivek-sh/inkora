@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme, Disableable, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, FontWeight, IntoElement, Render, SharedString, Task, Window,
@@ -20,6 +20,7 @@ use inkora_media::{FileFingerprint, ProbeError};
 
 use crate::SharedStore;
 use crate::transcript_panel::LANGUAGES;
+use crate::ui::{self, Tone};
 
 pub enum ImportEvent {
     /// `transcribe`: queue the transcription with these options.
@@ -170,7 +171,7 @@ impl ImportForm {
             ),
             Analysis::Done { probe: Err(e), .. } => (e.to_string(), theme.danger),
         };
-        div().text_sm().text_color(color).child(text)
+        div().text_xs().text_color(color).child(text)
     }
 }
 
@@ -215,117 +216,132 @@ fn file_name(path: &Path) -> String {
 
 impl Render for ImportForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let label =
-            |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).child(text);
+        let languages = LANGUAGES
+            .iter()
+            .map(|(label, code)| {
+                let code = code.map(str::to_string);
+                ui::Segment::new(
+                    *label,
+                    self.language == code,
+                    cx.listener(move |this, _, _, cx| {
+                        this.language = code.clone();
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
 
         div()
             .size_full()
             .flex()
             .justify_center()
             .overflow_hidden()
+            .bg(ui::canvas())
             .child(
                 v_flex()
                     .id("import-form")
                     .w_full()
-                    .max_w(px(640.))
+                    .max_w(px(680.))
                     .h_full()
                     .overflow_y_scroll()
                     .gap_4()
-                    .p_6()
+                    .px_6()
+                    .py_6()
+                    .child(ui::section(
+                        "Importar video",
+                        Some("Revisa los datos y pulsa «Importar». Todo se puede cambiar después."),
+                    ))
                     .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Importar video"),
+                        ui::card().child(
+                            h_flex()
+                                .gap_3()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .size(px(36.))
+                                        .flex_none()
+                                        .rounded_lg()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(ui::accent_soft())
+                                        .child(ui::icon(IconName::File, ui::accent())),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(file_name(&self.path)),
+                                        )
+                                        .child(self.render_analysis(cx))
+                                        .child(ui::help(self.path.display().to_string()).truncate())
+                                        .child(ui::help(
+                                            "El video no se copia: Inkora guarda su ruta y una \
+                                             huella para notar si se mueve o cambia.",
+                                        )),
+                                ),
+                        ),
                     )
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(file_name(&self.path)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.path.display().to_string()),
-                            )
-                            .child(self.render_analysis(cx)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(label("Título"))
-                            .child(Input::new(&self.title)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(label("Instrucciones para la IA"))
-                            .child(Textarea::new(&self.brief))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                "Ej.: «Se muestra un documento Word que me interesa literal, sin \
-                                 resúmenes; recréalo a partir del video». Se usan al generar \
-                                 resultados (fase 3) y se pueden cambiar desde la sesión.",
+                        ui::card()
+                            .gap_4()
+                            .child(ui::field("Título", Input::new(&self.title), None))
+                            .child(ui::field(
+                                "Instrucciones para la IA (opcional)",
+                                Textarea::new(&self.brief),
+                                Some(
+                                    "Ej.: «Se muestra un documento Word que me interesa literal, \
+                                     sin resúmenes; recréalo a partir del video». Se pueden \
+                                     cambiar desde la pestaña IA de la sesión."
+                                        .into(),
+                                ),
                             )),
                     )
                     .child(
-                        v_flex()
-                            .gap_2()
+                        ui::card()
                             .child(
-                                Checkbox::new("transcribe")
-                                    .label("Transcribir al importar")
-                                    .checked(self.transcribe)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.transcribe = *checked;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_4()
+                                    .items_center()
+                                    .child(ui::card_title(
+                                        "Transcribir al importar",
+                                        Some(
+                                            "En segundo plano y en este equipo: puedes seguir \
+                                             tomando notas, abrir otra sesión o minimizar Inkora.",
+                                        ),
+                                    ))
+                                    .child(
+                                        Switch::new("transcribe")
+                                            .checked(self.transcribe)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.transcribe = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
                             )
                             .when(self.transcribe, |el| {
-                                el.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(div().mr_1().text_sm().child("Idioma del audio:"))
-                                        .children(LANGUAGES.iter().enumerate().map(
-                                            |(i, (label, code))| {
-                                                let code = code.map(str::to_string);
-                                                Button::new(("lang", i))
-                                                    .small()
-                                                    .ghost()
-                                                    .label(*label)
-                                                    .selected(self.language == code)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.language = code.clone();
-                                                        cx.notify();
-                                                    }))
-                                            },
-                                        )),
-                                )
-                            })
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                "Se hace en segundo plano y en este equipo: puedes seguir \
-                                 tomando notas, abrir otra sesión o minimizar Inkora. No hace \
-                                 falta reproducir el video ni escuchar el audio.",
-                            )),
+                                el.child(ui::field(
+                                    "Idioma del audio",
+                                    ui::segmented("import-lang", languages),
+                                    None,
+                                ))
+                            }),
                     )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "El video no se copia: Inkora guarda la ruta y una huella del archivo \
-                             para detectar si se mueve o cambia.",
-                    ))
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|e| div().text_sm().text_color(theme.danger).child(e)),
-                    )
+                    .children(self.error.clone().map(|e| ui::callout(Tone::Danger, e)))
                     .child(
                         h_flex()
                             .gap_2()
                             .justify_end()
-                            .child(Button::new("cancel").ghost().label("Cancelar").on_click(
+                            .pb_4()
+                            .child(Button::new("cancel").outline().label("Cancelar").on_click(
                                 cx.listener(|_, _, _, cx| cx.emit(ImportEvent::Cancelled)),
                             ))
                             .child(

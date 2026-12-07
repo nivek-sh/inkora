@@ -8,6 +8,7 @@ mod jobs;
 mod session_view;
 mod settings_view;
 mod transcript_panel;
+mod ui;
 mod win;
 mod workspace;
 
@@ -62,6 +63,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            ui::apply_theme(cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(860.)), cx)),

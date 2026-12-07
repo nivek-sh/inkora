@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, ExternalPaths, FontWeight, IntoElement, PathPromptOptions, PromptLevel,
@@ -15,6 +15,7 @@ use crate::import::{ImportEvent, ImportForm};
 use crate::jobs::{JobState, Jobs, JobsEvent, list_badge};
 use crate::session_view::{SessionEvent, SessionView};
 use crate::settings_view::{SettingsEvent, SettingsView};
+use crate::ui::{self, Tone};
 use crate::win::{self, Taskbar};
 
 enum Main {
@@ -225,12 +226,14 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let active = self.active_session(cx);
+        let in_settings = matches!(self.main, Main::Settings(..));
         let jobs = self.jobs.read(cx);
         let rows = self.sessions.iter().enumerate().map(|(i, s)| {
             let id = s.id;
+            // In the settings the session stays marked, but lighter.
             let is_active = active == Some(id);
+            let is_open = is_active && !in_settings;
             let transcript = jobs.state(id);
             let analysis = jobs.analysis(id);
             let badge = list_badge(transcript, analysis);
@@ -239,13 +242,11 @@ impl Workspace {
                 Some(s) if list_badge(Some(s), None).is_some() => Some(s),
                 _ => analysis,
             };
-            let badge_color = match shown {
-                Some(JobState::Failed(_)) => theme.danger,
-                Some(JobState::Cancelled { .. } | JobState::Paused { .. }) => {
-                    theme.muted_foreground
-                }
-                Some(JobState::Waiting(_)) => theme.warning,
-                _ => theme.primary,
+            let tone = match shown {
+                Some(JobState::Failed(_)) => Tone::Danger,
+                Some(JobState::Cancelled { .. } | JobState::Paused { .. }) => Tone::Neutral,
+                Some(JobState::Waiting(_)) => Tone::Warning,
+                _ => Tone::Accent,
             };
             let mut meta = Vec::new();
             if let Some(d) = s.duration {
@@ -255,70 +256,103 @@ impl Workspace {
                 1 => "1 nota".to_string(),
                 n => format!("{n} notas"),
             });
-            v_flex()
+            h_flex()
                 .id(("session", i))
                 .w_full()
                 .min_w_0()
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .rounded_lg()
+                .overflow_hidden()
                 .cursor_pointer()
-                .when(is_active, |el| el.bg(theme.sidebar_accent))
-                .when(!is_active, |el| el.hover(|s| s.bg(theme.muted)))
+                .when(is_open, |el| el.bg(ui::accent_soft()))
+                .when(is_active && in_settings, |el| el.bg(ui::sunken()))
+                .when(!is_active, |el| el.hover(|s| s.bg(ui::sunken())))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.active_session(cx) != Some(id) {
+                    let showing = matches!(this.main, Main::Session(_))
+                        && this.active_session(cx) == Some(id);
+                    if !showing {
                         this.open_session(id, window, cx);
                     }
                 }))
-                .child(div().truncate().text_sm().child(s.title.clone()))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(meta.join(" · ")),
+                        .w(px(3.))
+                        .h_full()
+                        .flex_none()
+                        .when(is_open, |el| el.bg(ui::accent())),
                 )
-                .children(badge.map(|b| div().text_xs().text_color(badge_color).child(b)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .px_2()
+                        .py_2()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .when(is_open, |el| {
+                                    el.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::accent_strong())
+                                })
+                                .child(s.title.clone()),
+                        )
+                        .child(ui::help(meta.join(" · ")))
+                        .children(badge.map(|b| h_flex().pt_1().child(ui::tag(b, tone)))),
+                )
         });
+        let count = self.sessions.len();
 
         v_flex()
-            .w(px(240.))
+            .w(px(248.))
             .h_full()
             .flex_none()
-            .gap_3()
-            .p_4()
-            .bg(theme.sidebar)
+            .bg(ui::canvas())
             .border_r_1()
-            .border_color(theme.border)
+            .border_color(ui::line())
             .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Inkora"),
+                v_flex()
+                    .gap_3()
+                    .p_4()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(10.)).rounded_sm().bg(ui::accent()))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Inkora"),
+                            ),
+                    )
+                    .child(
+                        Button::new("import")
+                            .primary()
+                            .w_full()
+                            .icon(IconName::Plus)
+                            .label("Importar video")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_file(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("record")
+                            .outline()
+                            .w_full()
+                            .icon(IconName::Mic)
+                            .label("Grabar (próximamente)")
+                            .disabled(true),
+                    ),
             )
             .child(
-                Button::new("record")
-                    .label("Grabar")
-                    .disabled(true)
-                    .tooltip("Grabación con libobs: fase 4"),
-            )
-            .child(
-                Button::new("import")
-                    .primary()
-                    .label("Importar video")
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_file(window, cx))),
-            )
-            .child(
-                Button::new("ai-settings")
-                    .ghost()
-                    .label("Ajustes de IA")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                div()
-                    .mt_4()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("SESIONES"),
+                h_flex()
+                    .px_4()
+                    .pt_2()
+                    .pb_1()
+                    .items_center()
+                    .child(div().flex_1().child(ui::label("SESIONES")))
+                    .child(ui::help(count.to_string())),
             )
             .child(
                 v_flex()
@@ -326,37 +360,80 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .gap_1()
+                    .px_2()
+                    .gap_0p5()
                     .when(self.sessions.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("Todavía no hay sesiones."),
-                        )
+                        el.child(div().px_2().child(ui::help(
+                            "Todavía no hay sesiones. Importa un video para crear la primera.",
+                        )))
                     })
                     .children(rows),
+            )
+            .child(
+                div().p_2().border_t_1().border_color(ui::line()).child(
+                    h_flex()
+                        .id("ai-settings")
+                        .gap_2()
+                        .items_center()
+                        .px_3()
+                        .h(px(36.))
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .text_sm()
+                        .when(in_settings, |el| {
+                            el.bg(ui::accent_soft())
+                                .text_color(ui::accent_strong())
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!in_settings, |el| {
+                            el.text_color(ui::text_soft())
+                                .hover(|s| s.bg(ui::sunken()).text_color(ui::text()))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !matches!(this.main, Main::Settings(..)) {
+                                this.open_settings(window, cx)
+                            }
+                        }))
+                        .child(ui::icon(
+                            IconName::Settings,
+                            if in_settings {
+                                ui::accent()
+                            } else {
+                                ui::text_soft()
+                            },
+                        ))
+                        .child("Ajustes de IA"),
+                ),
             )
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .gap_3()
+            .bg(ui::canvas())
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Importa un video para empezar"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Usa «Importar video» o arrastra el archivo a esta ventana."),
+                ui::card().max_w(px(440.)).items_center().p_8().child(
+                    v_flex()
+                        .items_center()
+                        .gap_4()
+                        .child(ui::empty(
+                            IconName::FolderOpen,
+                            "Importa un video para empezar",
+                            "Elige un archivo o arrástralo a esta ventana. Inkora lo transcribe \
+                             en este equipo y la IA prepara un resumen y una guía con capturas.",
+                        ))
+                        .child(
+                            Button::new("welcome-import")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label("Importar video")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.pick_file(window, cx)),
+                                ),
+                        ),
+                ),
             )
     }
 }

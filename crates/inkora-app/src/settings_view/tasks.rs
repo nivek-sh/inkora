@@ -5,17 +5,17 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::{
-    ActiveTheme, Disableable, IndexPath, Selectable, Sizable, h_flex, v_flex,
-};
+use gpui_kit::component::{Disableable, IconName, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window, div,
     px,
 };
+
+use crate::ui::{self, Tone};
 use inkora_ai::{AiSettings, AiTask, ModelInfo, ProviderConfig, ProviderKind, TaskChoice};
 
-use super::{MAX_MODELS, SettingsView, efforts};
+use super::{MAX_MODELS, SettingsView, efforts, model_label};
 
 /// A provider in a selector. An empty id is "the default provider".
 #[derive(Clone)]
@@ -114,7 +114,7 @@ impl TaskPage {
                 ));
                 let model = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("Vacío: el modelo del proveedor")
+                        .placeholder("El del proveedor")
                         .default_value(
                             settings
                                 .choice(task)
@@ -347,249 +347,286 @@ impl SettingsView {
         parts.join(" · ")
     }
 
+    /// "Lo hará: Claude Code · opus", at the foot of a card.
+    fn verdict(config: Option<ProviderConfig>, lead: &str) -> impl IntoElement {
+        let (text, color) = match config {
+            Some(c) => (Self::describe(&c), ui::text()),
+            None => (
+                "nadie todavía: elige un proveedor".to_string(),
+                ui::text_faint(),
+            ),
+        };
+        h_flex()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(ui::canvas())
+            .child(ui::icon(IconName::Bot, ui::accent()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(ui::text_soft())
+                    .child(lead.to_string()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(text),
+            )
+    }
+
     fn render_task(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = &self.tasks.rows[index];
         let task = row.task;
-        let theme = cx.theme();
-        let (muted, danger, warning, border) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.warning,
-            theme.border,
-        );
         let own = self.settings.choice(task).cloned();
         let provider = self
             .task_provider_id(task)
             .and_then(|id| self.settings.get(&id).cloned());
         let effective = self.settings.for_task(task);
+        let customized = own.is_some();
 
-        let mut card = v_flex()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(task.label()),
-                            )
-                            .child(div().text_xs().text_color(muted).child(task.hint())),
-                    )
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_none()
-                            .child(Select::new(&row.provider).small()),
-                    ),
-            );
+        let header = h_flex()
+            .gap_3()
+            .items_start()
+            .child(ui::step_number(index + 1))
+            .child(ui::card_title(task.label(), Some(task.hint())))
+            .child(if customized {
+                ui::tag("Elección propia", Tone::Accent)
+            } else {
+                ui::tag("Usa el predeterminado", Tone::Neutral)
+            });
+
+        let provider_field = ui::field(
+            "Proveedor",
+            div().w(px(210.)).child(Select::new(&row.provider).small()),
+            None,
+        );
 
         let Some(provider) = provider else {
-            return card
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(danger)
-                        .child("Sin proveedor: elige el predeterminado arriba."),
-                )
+            return ui::card()
+                .child(header)
+                .child(provider_field)
+                .child(ui::callout(
+                    Tone::Warning,
+                    "Sin proveedor: elige el predeterminado arriba o uno para esta tarea.",
+                ))
                 .into_any_element();
         };
 
         // Model of this task; empty keeps the provider's.
-        let provider_model = provider
-            .model
-            .clone()
-            .map(|m| format!("vacío usa {m}, el modelo elegido en {}", provider.name))
-            .unwrap_or_else(|| format!("vacío usa el modelo predeterminado de {}", provider.name));
-        card = card.child(
-            v_flex()
-                .gap_1()
-                .child(div().text_xs().child(format!("Modelo ({provider_model})")))
+        let model_hint = match &provider.model {
+            Some(m) => format!("Vacío: usa {m}, el de {}.", provider.name),
+            None => format!("Vacío: usa el modelo predeterminado de {}.", provider.name),
+        };
+        let model_field = ui::field(
+            "Modelo",
+            h_flex()
+                .gap_2()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&row.model).small()))
-                        .child(
-                            Button::new(("task-models", index))
-                                .small()
-                                .ghost()
-                                .label(if row.loading {
-                                    "Cargando…"
-                                } else {
-                                    "Ver modelos"
-                                })
-                                .disabled(row.loading)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_task_models(task, cx)
-                                })),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&row.model).small()),
+                )
+                .child(
+                    Button::new(("task-models", index))
+                        .small()
+                        .outline()
+                        .label(if row.loading {
+                            "Cargando…"
+                        } else {
+                            "Ver modelos"
+                        })
+                        .disabled(row.loading)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load_task_models(task, cx)),
                         ),
                 ),
-        );
-        match &row.models {
-            Some(Ok(models)) if models.is_empty() => {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("No ofrece una lista; escribe el nombre del modelo."),
-                );
-            }
-            Some(Ok(models)) => {
-                let current = own.as_ref().and_then(|c| c.model.clone());
-                card = card.child(h_flex().flex_wrap().gap_1().children(
-                    models.iter().take(MAX_MODELS).enumerate().map(|(i, m)| {
-                        let model = m.id.clone();
-                        let input = row.model.clone();
-                        let label = match m.vision {
-                            Some(true) => format!("{} · imágenes", m.name),
-                            _ => m.name.clone(),
-                        };
-                        Button::new(("task-model", index * 100 + i))
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .selected(current.as_deref() == Some(m.id.as_str()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // `set_value` emits no Change event: save here.
-                                input.update(cx, |i, cx| i.set_value(model.clone(), window, cx));
-                                this.set_task_model(task, model.clone(), window, cx);
-                            }))
+            Some(model_hint),
+        )
+        .flex_1();
+
+        let levels = efforts(provider.kind);
+        let effort_field = (!levels.is_empty()).then(|| {
+            let current = own.as_ref().and_then(|c| c.effort.clone());
+            let mut items = vec![ui::Segment::new(
+                "Del proveedor",
+                current.is_none(),
+                cx.listener(move |this, _, window, cx| {
+                    this.set_task_effort(task, None, window, cx)
+                }),
+            )];
+            for (value, label) in levels {
+                items.push(ui::Segment::new(
+                    *label,
+                    current.as_deref() == Some(*value),
+                    cx.listener(move |this, _, window, cx| {
+                        this.set_task_effort(task, Some((*value).into()), window, cx)
                     }),
                 ));
             }
-            Some(Err(e)) => {
+            ui::field(
+                "Esfuerzo",
+                ui::segmented(SharedString::from(format!("task-effort-{index}")), items),
+                None,
+            )
+        });
+
+        let mut card = ui::card()
+            .child(header)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(provider_field)
+                    .child(div().flex_1().min_w_0().child(model_field)),
+            )
+            .children(effort_field);
+
+        match &row.models {
+            Some(Ok(models)) if models.is_empty() => {
+                card = card.child(ui::help(
+                    "Este proveedor no ofrece una lista: escribe el nombre del modelo.",
+                ));
+            }
+            Some(Ok(models)) => {
+                let current = own.as_ref().and_then(|c| c.model.clone());
                 card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(format!("No se pudo leer la lista: {e}")),
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(ui::canvas())
+                        .child(ui::label(format!(
+                            "Modelos de {}: pulsa uno para elegirlo",
+                            provider.name
+                        )))
+                        .child(h_flex().flex_wrap().gap_1p5().children(
+                            models.iter().take(MAX_MODELS).enumerate().map(|(i, m)| {
+                                let model = m.id.clone();
+                                let input = row.model.clone();
+                                ui::choice_chip(
+                                    ("task-model", index * 100 + i),
+                                    model_label(m),
+                                    current.as_deref() == Some(m.id.as_str()),
+                                    cx.listener(move |this, _, window, cx| {
+                                        // `set_value` emits no Change event: save here.
+                                        input.update(cx, |i, cx| {
+                                            i.set_value(model.clone(), window, cx)
+                                        });
+                                        this.set_task_model(task, model.clone(), window, cx);
+                                    }),
+                                )
+                            }),
+                        )),
                 );
+            }
+            Some(Err(e)) => {
+                card = card.child(ui::callout(
+                    Tone::Danger,
+                    format!("No se pudo leer la lista: {e}"),
+                ));
             }
             None => {}
-        }
-
-        let levels = efforts(provider.kind);
-        if !levels.is_empty() {
-            let current = own.as_ref().and_then(|c| c.effort.clone());
-            let mut buttons = h_flex()
-                .gap_1()
-                .items_center()
-                .child(div().text_xs().mr_1().child("Esfuerzo:"));
-            buttons = buttons.child(
-                Button::new(("task-effort", index * 10))
-                    .small()
-                    .ghost()
-                    .label("El del proveedor")
-                    .selected(current.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_task_effort(task, None, window, cx)
-                    })),
-            );
-            for (j, (value, label)) in levels.iter().enumerate() {
-                buttons = buttons.child(
-                    Button::new(("task-effort", index * 10 + j + 1))
-                        .small()
-                        .ghost()
-                        .label(*label)
-                        .selected(current.as_deref() == Some(*value))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_task_effort(task, Some((*value).into()), window, cx)
-                        })),
-                );
-            }
-            card = card.child(buttons);
         }
 
         if task == AiTask::Vision
             && provider.kind == ProviderKind::OpenAiCompatible
             && provider.vision != Some(true)
         {
-            card = card.child(div().text_xs().text_color(warning).child(
+            card = card.child(ui::callout(
+                Tone::Warning,
                 "Este modelo no está marcado como capaz de ver imágenes: solo recibirá el \
                  texto leído por el OCR.",
             ));
         }
-        if let Some(config) = effective {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("Lo hace: {}", Self::describe(&config))),
-            );
-        }
-        card.into_any_element()
+        card.child(Self::verdict(effective, "Lo hará:"))
+            .into_any_element()
     }
 
     pub(super) fn render_tasks(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows: Vec<AnyElement> = (0..self.tasks.rows.len())
             .map(|i| self.render_task(i, cx))
             .collect();
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
         let custom = !self.settings.tasks.is_empty();
+        let default = self
+            .settings
+            .text
+            .as_deref()
+            .and_then(|id| self.settings.get(id).cloned());
+        let default_id = self.settings.text.clone();
+
+        let default_card = ui::card()
+            .border_color(ui::accent_line())
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(ui::card_title(
+                        "Proveedor predeterminado",
+                        Some(
+                            "Hace todas las tareas que no tengan una elección propia. Con una \
+                             sola suscripción, basta con elegirlo aquí.",
+                        ),
+                    ))
+                    .child(
+                        div().w(px(230.)).flex_none().child(
+                            Select::new(&self.tasks.default)
+                                .small()
+                                .placeholder("Elige uno"),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Self::verdict(default, "Usa:")))
+                    .children(default_id.map(|id| {
+                        Button::new("default-model")
+                            .small()
+                            .ghost()
+                            .label("Cambiar su modelo")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.show_provider(&id, cx)),
+                            )
+                    })),
+            );
 
         v_flex()
-            .gap_3()
-            .child(div().text_sm().text_color(muted).child(
-                "Elige quién hace cada parte del análisis. Con varias suscripciones puedes \
-                 repartir el trabajo entre ellas; con una sola, usar un modelo potente donde \
-                 importa y uno rápido en lo repetitivo.",
+            .gap_4()
+            .child(ui::section(
+                "Qué modelo hace qué",
+                Some(
+                    "El análisis se hace en varias tareas. Puedes dejar que el proveedor \
+                     predeterminado las haga todas, o repartirlas: un modelo potente donde \
+                     importa y uno rápido en lo repetitivo, o cada tarea con otra suscripción.",
+                ),
             ))
+            .child(default_card)
             .child(
-                v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_start()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Proveedor predeterminado"),
-                                    )
-                                    .child(div().text_xs().text_color(muted).child(
-                                        "Hace todas las tareas a las que no les elijas otro. \
-                                         Su modelo y esfuerzo se ajustan en «Proveedores».",
-                                    )),
-                            )
-                            .child(
-                                div().w(px(220.)).flex_none().child(
-                                    Select::new(&self.tasks.default)
-                                        .small()
-                                        .placeholder("Elige uno"),
-                                ),
-                            ),
-                    )
+                h_flex()
+                    .pt_2()
+                    .gap_3()
+                    .items_end()
+                    .child(div().flex_1().child(ui::section(
+                        "Tareas del análisis",
+                        Some("En el orden en que se hacen."),
+                    )))
                     .when(custom, |el| {
                         el.child(
-                            h_flex().child(div().flex_1()).child(
-                                Button::new("reset-tasks")
-                                    .small()
-                                    .ghost()
-                                    .label("Usar el predeterminado en todas las tareas")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_tasks(window, cx)
-                                    })),
-                            ),
+                            Button::new("reset-tasks")
+                                .small()
+                                .outline()
+                                .icon(IconName::Undo2)
+                                .label("Todas con el predeterminado")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.reset_tasks(window, cx)),
+                                ),
                         )
                     }),
             )

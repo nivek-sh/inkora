@@ -5,10 +5,10 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
@@ -20,6 +20,7 @@ use inkora_store::{MATCH_END, MATCH_START, SearchHit, SearchSource};
 
 use crate::SharedStore;
 use crate::jobs::{JobState, Jobs, JobsEvent, describe_step};
+use crate::ui::{self, Tone};
 
 /// A segment stays highlighted this long after it ends (pauses between lines).
 const GRACE: MediaTime = MediaTime::from_millis(1_500);
@@ -67,9 +68,7 @@ impl TranscriptPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Buscar en la transcripción y las notas")
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar en el video"));
         let language = jobs
             .read(cx)
             .options(session)
@@ -228,21 +227,21 @@ impl TranscriptPanel {
     // ----- rendering ------------------------------------------------------
 
     fn render_languages(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        h_flex()
-            .gap_1()
-            .items_center()
-            .children(LANGUAGES.iter().enumerate().map(|(i, (label, code))| {
+        let items = LANGUAGES
+            .iter()
+            .map(|(label, code)| {
                 let code = code.map(str::to_string);
-                Button::new(("lang", i))
-                    .small()
-                    .ghost()
-                    .label(*label)
-                    .selected(self.language == code)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                ui::Segment::new(
+                    *label,
+                    self.language == code,
+                    cx.listener(move |this, _, _, cx| {
                         this.language = code.clone();
                         cx.notify();
-                    }))
-            }))
+                    }),
+                )
+            })
+            .collect();
+        ui::segmented("lang", items)
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -250,21 +249,13 @@ impl TranscriptPanel {
         let state = jobs.state(self.session).cloned();
         let start_error = jobs.start_error.clone();
         let model = jobs.model_status();
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let danger = theme.danger;
-        let hint = |text: String| div().text_xs().text_color(muted).child(text);
 
         if let Some(e) = start_error {
-            return div()
-                .text_sm()
-                .text_color(danger)
-                .child(e)
-                .into_any_element();
+            return ui::callout(Tone::Danger, e).into_any_element();
         }
 
         let background = "Sigue en segundo plano: puedes minimizar Inkora, abrir otra sesión \
-                          o pausar el video. No reproduce nada en voz alta.";
+                          o pausar el video.";
         match state {
             Some(JobState::Queued) => v_flex()
                 .gap_2()
@@ -272,43 +263,25 @@ impl TranscriptPanel {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(div().flex_1().text_sm().child("En cola para transcribir…"))
-                        .child(
-                            Button::new("cancel-job")
-                                .small()
-                                .ghost()
-                                .label("Cancelar")
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                        ),
-                )
-                .child(hint(background.into()))
-                .into_any_element(),
-            Some(JobState::Running { step, fraction }) => v_flex()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().flex_1().text_sm().child(describe_step(&step)))
+                        .child(ui::icon(IconName::LoaderCircle, ui::accent()))
                         .child(
                             div()
+                                .flex_1()
                                 .text_sm()
-                                .text_color(muted)
-                                .child(format!("{:.0} %", fraction * 100.0)),
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("En cola para transcribir…"),
                         )
                         .child(
                             Button::new("cancel-job")
                                 .small()
-                                .ghost()
-                                .label("Detener")
-                                .tooltip("Lo ya transcrito se conserva")
+                                .outline()
+                                .label("Cancelar")
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                         ),
                 )
-                .child(Progress::new("job-progress").value(fraction * 100.0))
-                .child(hint(background.into()))
+                .child(ui::help(background))
                 .into_any_element(),
-            Some(JobState::Cancelled { fraction }) => v_flex()
+            Some(JobState::Running { step, fraction }) => v_flex()
                 .gap_2()
                 .child(
                     h_flex()
@@ -317,27 +290,57 @@ impl TranscriptPanel {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_sm()
-                                .child(format!("Detenida al {:.0} %", fraction * 100.0)),
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(describe_step(&step)),
                         )
                         .child(
-                            Button::new("resume-job")
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::accent())
+                                .child(format!("{:.0} %", fraction * 100.0)),
+                        )
+                        .child(
+                            Button::new("cancel-job")
                                 .small()
-                                .primary()
-                                .label("Reanudar")
-                                .on_click(cx.listener(|this, _, _, cx| this.resume(cx))),
+                                .outline()
+                                .label("Detener")
+                                .tooltip("Lo ya transcrito se conserva")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                         ),
+                )
+                .child(Progress::new("job-progress").value(fraction * 100.0))
+                .child(ui::help(background))
+                .into_any_element(),
+            Some(JobState::Cancelled { fraction }) => v_flex()
+                .gap_2()
+                .child(ui::callout(
+                    Tone::Neutral,
+                    format!(
+                        "Transcripción detenida al {:.0} %. Al reanudarla sigue donde quedó.",
+                        fraction * 100.0
+                    ),
+                ))
+                .child(
+                    h_flex().child(div().flex_1()).child(
+                        Button::new("resume-job")
+                            .small()
+                            .primary()
+                            .label("Reanudar")
+                            .on_click(cx.listener(|this, _, _, cx| this.resume(cx))),
+                    ),
                 )
                 .into_any_element(),
             Some(JobState::Failed(error)) => v_flex()
                 .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(danger)
-                        .child(format!("No se pudo transcribir: {error}")),
-                )
-                .child(
+                .child(ui::callout(
+                    Tone::Danger,
+                    format!("No se pudo transcribir: {error}"),
+                ))
+                .child(ui::field(
+                    "Idioma del audio",
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -350,31 +353,38 @@ impl TranscriptPanel {
                                 .label("Reintentar")
                                 .on_click(cx.listener(|this, _, _, cx| this.start(false, cx))),
                         ),
-                )
+                    None,
+                ))
                 .into_any_element(),
             Some(JobState::Done) if self.has_transcript() => h_flex()
                 .gap_2()
                 .items_center()
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("{} líneas", self.segments.len())),
+                        .gap_1p5()
+                        .items_center()
+                        .child(ui::icon(IconName::CircleCheck, Tone::Success.colors().0))
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
+                            match self.segments.len() {
+                                1 => "Transcrita · 1 línea".to_string(),
+                                n => format!("Transcrita · {n} líneas"),
+                            },
+                        )),
                 )
-                .child(self.render_languages(cx))
                 .child(
                     Button::new("redo-job")
                         .small()
-                        .ghost()
+                        .outline()
+                        .icon(IconName::RefreshCw)
                         .label("Rehacer")
-                        .tooltip("Transcribir de nuevo desde el principio")
+                        .tooltip("Transcribir de nuevo desde el principio, con el idioma elegido")
                         .on_click(cx.listener(|this, _, _, cx| this.start(true, cx))),
                 )
                 .into_any_element(),
             // Never transcribed (or done without any speech).
             _ => {
-                let mut model_line = format!("Modelo: {} ({})", model.label, model.backend);
+                let mut model_line = format!("Modelo {} ({})", model.label, model.backend);
                 if !model.installed {
                     model_line.push_str(&format!(
                         " · se descarga una vez, {} MB",
@@ -383,31 +393,40 @@ impl TranscriptPanel {
                 }
                 let done_empty = matches!(state, Some(JobState::Done));
                 v_flex()
-                    .gap_2()
+                    .gap_3()
                     .when(done_empty, |el| {
-                        el.child(div().text_sm().child("No se detectó voz en el audio."))
+                        el.child(ui::callout(Tone::Warning, "No se detectó voz en el audio."))
                     })
-                    .child(div().text_sm().child(
-                        "Transcribe el audio en este equipo; nada sale de él. Idioma del audio:",
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Transcribe el audio"),
+                            )
+                            .child(div().text_sm().text_color(ui::text_soft()).child(
+                                "Se hace en este equipo: nada sale de él. Luego puedes buscar \
+                                 en lo dicho y la IA lo usa para el análisis.",
+                            )),
+                    )
+                    .child(ui::field(
+                        "Idioma del audio",
+                        self.render_languages(cx),
+                        Some(model_line),
                     ))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(self.render_languages(cx))
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("start-job")
-                                    .small()
-                                    .primary()
-                                    .label("Transcribir")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start(done_empty, cx)
-                                    })),
-                            ),
+                        h_flex().child(div().flex_1()).child(
+                            Button::new("start-job")
+                                .primary()
+                                .icon(IconName::Play)
+                                .label("Transcribir")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.start(done_empty, cx)),
+                                ),
+                        ),
                     )
-                    .child(hint(model_line))
-                    .child(hint(background.into()))
                     .into_any_element()
             }
         }
@@ -422,36 +441,34 @@ impl TranscriptPanel {
         let Some(seg) = self.segments.get(ix) else {
             return div().into_any_element();
         };
-        let theme = cx.theme();
         let current = self.current == Some(ix);
         let t = seg.start;
         // Doubtful lines are dimmed so they get a second look.
         let doubtful = seg.confidence.is_some_and(|c| c < 0.5);
-        h_flex()
+        let row = h_flex()
             .id(("seg", ix))
             .w_full()
-            .gap_2()
-            .px_3()
-            .py_1()
+            .gap_3()
+            .px_2()
+            .py_1p5()
             .items_start()
             .cursor_pointer()
             .rounded_md()
-            .border_l_2()
-            .border_color(if current {
-                theme.primary
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .when(current, |el| el.bg(theme.accent))
-            .when(!current, |el| el.hover(|s| s.bg(theme.muted)))
+            .when(current, |el| el.bg(ui::accent_soft()))
+            .when(!current, |el| el.hover(|s| s.bg(ui::sunken())))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(TranscriptEvent::Seek(t))))
             .child(
                 div()
                     .flex_none()
-                    .w(px(52.))
+                    .w(px(44.))
                     .pt(px(1.))
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if current {
+                        ui::accent()
+                    } else {
+                        ui::text_faint()
+                    })
                     .child(t.to_string()),
             )
             .child(
@@ -459,45 +476,48 @@ impl TranscriptPanel {
                     .flex_1()
                     .min_w_0()
                     .text_sm()
-                    .when(doubtful, |el| el.text_color(theme.muted_foreground))
+                    .when(current, |el| el.text_color(ui::accent_strong()))
+                    .when(doubtful && !current, |el| el.text_color(ui::text_faint()))
                     .child(seg.text.clone()),
-            )
-            .into_any_element()
+            );
+        div().w_full().px_2().child(row).into_any_element()
     }
 
     fn render_hits(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let mark = HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
-            background_color: Some(theme.warning.opacity(0.35)),
+            background_color: Some(gpui_kit::rgb(0xfde68a).into()),
             ..Default::default()
         };
         let rows = self.hits.iter().enumerate().map(|(i, hit)| {
             let t = hit.t;
             let (text, ranges) = parse_snippet(&hit.snippet);
             let source = match hit.source {
-                SearchSource::Transcript => "",
-                SearchSource::Note => "Nota · ",
-                SearchSource::Screen => "Pantalla · ",
+                SearchSource::Transcript => ("Dicho", Tone::Neutral),
+                SearchSource::Note => ("Nota", Tone::Warning),
+                SearchSource::Screen => ("Pantalla", Tone::Accent),
             };
-            v_flex()
+            let row = v_flex()
                 .id(("hit", i))
                 .w_full()
-                .px_3()
-                .py_1()
+                .gap_1()
+                .px_2()
+                .py_1p5()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.muted))
+                .hover(|s| s.bg(ui::sunken()))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(TranscriptEvent::Seek(t))))
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{source}{t}")),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(ui::tag(source.0, source.1))
+                        .child(ui::help(t.to_string())),
                 )
                 .child(div().text_sm().child(
                     StyledText::new(text).with_highlights(ranges.into_iter().map(|r| (r, mark))),
-                ))
+                ));
+            div().w_full().px_2().child(row)
         });
         let count = match self.hits.len() {
             0 => "Sin resultados".to_string(),
@@ -513,16 +533,10 @@ impl TranscriptPanel {
             .py_1()
             .child(
                 h_flex()
-                    .px_3()
+                    .px_4()
                     .py_1()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(count),
-                    )
+                    .child(div().flex_1().child(ui::label(count)))
                     .child(
                         Button::new("clear-search")
                             .xsmall()
@@ -575,30 +589,41 @@ impl Render for TranscriptPanel {
         };
         let follow = self.follow;
         let has_segments = !self.segments.is_empty();
-        let theme = cx.theme();
-
         v_flex()
             .size_full()
             .child(
                 v_flex()
                     .gap_2()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(ui::line())
                     .child(status),
             )
             .when(has_segments, |el| {
                 el.child(
-                    v_flex()
-                        .gap_2()
-                        .px_3()
-                        .pt_2()
-                        .child(Input::new(&self.search).small().cleanable(true))
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .px_4()
+                        .py_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.search)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(ui::icon(IconName::Search, ui::text_faint())),
+                            ),
+                        )
                         .when(!searching, |el| {
                             el.child(
-                                Checkbox::new("follow")
+                                Switch::new("follow")
+                                    .small()
                                     .label("Seguir el video")
                                     .checked(follow)
+                                    .tooltip(
+                                        "La lista acompaña al video y marca la línea que suena",
+                                    )
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.follow = *checked;
                                         if let (true, Some(i)) = (this.follow, this.current) {
@@ -613,7 +638,7 @@ impl Render for TranscriptPanel {
             .children(
                 self.error
                     .clone()
-                    .map(|e| div().px_3().text_xs().text_color(theme.danger).child(e)),
+                    .map(|e| div().px_4().child(ui::callout(Tone::Danger, e))),
             )
             .child(body)
     }

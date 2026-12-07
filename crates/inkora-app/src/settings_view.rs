@@ -12,17 +12,19 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, IntoElement, Render, SharedString,
-    Subscription, Window, div, px,
+    AnyElement, Context, Entity, EventEmitter, FontWeight, IntoElement, Render, ScrollHandle,
+    SharedString, Subscription, Window, div, point, px,
 };
 use inkora_ai::detect::CliStatus;
 use inkora_ai::{AiSettings, ModelInfo, ProviderConfig, ProviderKind, Request};
 
 use crate::SharedStore;
 use crate::jobs::Jobs;
+use crate::ui::{self, Tone};
 
 /// Most models listed under a provider.
 const MAX_MODELS: usize = 40;
@@ -50,6 +52,7 @@ struct Card {
 enum Page {
     Tasks,
     Providers,
+    Privacy,
 }
 
 pub struct SettingsView {
@@ -60,6 +63,7 @@ pub struct SettingsView {
     tasks: tasks::TaskPage,
     cards: Vec<Card>,
     open: Option<String>,
+    scroll: ScrollHandle,
     changed: bool,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -181,6 +185,7 @@ impl SettingsView {
             tasks,
             cards,
             open,
+            scroll: ScrollHandle::new(),
             changed: false,
             error: None,
             _subscriptions: subscriptions,
@@ -399,44 +404,83 @@ enum Field {
     BaseUrl,
 }
 
+/// Where a provider stands, as a tag and a detail line.
+struct Status {
+    tag: &'static str,
+    tone: Tone,
+    detail: String,
+}
+
 impl SettingsView {
-    fn status_line(&self, config: &ProviderConfig, card: &Card) -> (String, Option<bool>) {
+    fn status(&self, config: &ProviderConfig, card: &Card) -> Status {
+        let status = |tag, tone, detail: String| Status { tag, tone, detail };
         if config.kind.is_subscription() {
             if card.detecting && card.detected.is_none() {
-                return ("Buscando…".into(), None);
+                return status("Buscando…", Tone::Neutral, String::new());
             }
             let Some(s) = &card.detected else {
-                return (String::new(), None);
+                return status("Sin comprobar", Tone::Neutral, String::new());
             };
             if s.program.is_none() {
-                return ("No está instalado".into(), Some(false));
+                return status(
+                    "No instalado",
+                    Tone::Neutral,
+                    "No está en este equipo".into(),
+                );
             }
             let mut parts = vec![match &s.version {
-                Some(v) => format!("Instalado {v}"),
+                Some(v) => format!("Versión {v}"),
                 None => "Instalado".into(),
             }];
-            match s.signed_in {
-                Some(true) => parts.push(match &s.account {
-                    Some(a) => format!("sesión iniciada ({a})"),
-                    None => "sesión iniciada".into(),
-                }),
-                Some(false) => parts.push("sin sesión".into()),
-                None => {}
+            if let Some(a) = &s.account {
+                parts.push(format!("cuenta {a}"));
             }
-            (parts.join(" · "), Some(s.ready()))
+            let detail = parts.join(" · ");
+            match s.signed_in {
+                Some(false) => status("Sin sesión", Tone::Warning, detail),
+                _ if s.ready() => status("Listo", Tone::Success, detail),
+                _ => status("Revisar", Tone::Warning, detail),
+            }
         } else if config.kind == ProviderKind::OpenAiCompatible {
             match &config.base_url {
-                Some(url) if inkora_ai::settings::is_local(config) => {
-                    (format!("Local · {url}"), Some(config.model.is_some()))
+                Some(url) if config.model.is_some() => {
+                    let place = if inkora_ai::settings::is_local(config) {
+                        format!("Local · {url}")
+                    } else {
+                        url.clone()
+                    };
+                    status("Configurado", Tone::Success, place)
                 }
-                Some(url) => (url.clone(), Some(config.model.is_some())),
-                None => ("Sin configurar".into(), Some(false)),
+                Some(url) => status("Falta el modelo", Tone::Warning, url.clone()),
+                None => status("Sin configurar", Tone::Neutral, String::new()),
             }
         } else if card.has_key {
-            ("Clave guardada".into(), Some(true))
+            status("Clave guardada", Tone::Success, String::new())
         } else {
-            ("Sin clave".into(), Some(false))
+            status("Sin clave", Tone::Neutral, String::new())
         }
+    }
+
+    fn toggle_card(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open = if self.open.as_deref() == Some(id) {
+            None
+        } else {
+            Some(id.to_string())
+        };
+        cx.notify();
+    }
+
+    /// The provider card, opened, on the providers page.
+    pub(super) fn show_provider(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open = Some(id.to_string());
+        self.show_page(Page::Providers, cx);
+    }
+
+    /// Each page starts at its top.
+    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     fn render_card(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -444,120 +488,112 @@ impl SettingsView {
         let Some(config) = self.settings.get(&card.id).cloned() else {
             return div().into_any_element();
         };
-        let theme = cx.theme();
-        let (muted, danger, success, border, primary) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.success,
-            theme.border,
-            theme.primary,
-        );
         let id = card.id.clone();
         let open = self.open.as_deref() == Some(id.as_str());
         let is_default = self.settings.text.as_deref() == Some(id.as_str());
-        let (status, ok) = self.status_line(&config, card);
-        let mut roles = Vec::new();
-        if is_default {
-            roles.push("Predeterminado".to_string());
-        }
-        match self.tasks_using(&id) {
-            0 => {}
-            1 => roles.push("1 tarea".into()),
-            n => roles.push(format!("{n} tareas")),
-        }
+        let status = self.status(&config, card);
+        let used = self.tasks_using(&id);
 
+        let mut detail = vec![config.kind.plan_hint().to_string()];
+        if !status.detail.is_empty() {
+            detail.push(status.detail.clone());
+        }
         let header = {
             let id = id.clone();
             h_flex()
                 .id(("provider", index))
                 .gap_3()
                 .items_center()
+                .px_4()
+                .py_3()
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open = if this.open.as_deref() == Some(id.as_str()) {
-                        None
-                    } else {
-                        Some(id.clone())
-                    };
-                    cx.notify();
-                }))
-                .child(div().size(px(8.)).rounded_full().flex_none().bg(match ok {
-                    Some(true) => success,
-                    Some(false) => muted,
-                    None => border,
-                }))
+                .hover(|s| s.bg(ui::canvas()))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(&id, cx)))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .gap_1()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(config.name.clone()),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(config.name.clone()),
+                                )
+                                .child(ui::tag(status.tag, status.tone))
+                                .when(is_default, |el| {
+                                    el.child(ui::tag("Predeterminado", Tone::Accent))
+                                })
+                                .when(used > 0, |el| {
+                                    el.child(ui::tag(
+                                        if used == 1 {
+                                            "En 1 tarea".to_string()
+                                        } else {
+                                            format!("En {used} tareas")
+                                        },
+                                        Tone::Neutral,
+                                    ))
+                                })
+                                .when(config.kind == ProviderKind::OpenAiCompatible, |el| {
+                                    el.child(ui::tag("Experimental", Tone::Warning))
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{} · {status}", config.kind.plan_hint())),
-                        ),
+                        .child(ui::help(detail.join(" · "))),
                 )
-                .when(config.kind == ProviderKind::OpenAiCompatible, |el| {
-                    el.child(
-                        div()
-                            .px_2()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(muted)
-                            .border_1()
-                            .border_color(muted)
-                            .child("Experimental"),
-                    )
-                })
-                .children(roles.into_iter().map(|r| {
-                    div()
-                        .px_2()
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(primary)
-                        .border_1()
-                        .border_color(primary)
-                        .child(r)
-                }))
+                .child(ui::icon(
+                    if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    ui::text_faint(),
+                ))
         };
 
-        let mut body = v_flex().gap_3().pt_2();
+        let mut body = v_flex()
+            .gap_4()
+            .px_4()
+            .pt_3()
+            .pb_4()
+            .border_t_1()
+            .border_color(ui::line());
         if open {
             let kind = config.kind;
             // Install and sign-in for the subscription CLIs.
             if kind.is_subscription() {
                 let detected = card.detected.clone();
                 let mut row = h_flex().gap_2().items_center().flex_wrap();
-                if let Some(warning) = detected.as_ref().and_then(|d| d.warning.clone()) {
-                    row = row.child(div().w_full().text_xs().text_color(danger).child(warning));
-                }
                 if detected.as_ref().is_some_and(|d| d.program.is_none()) {
                     if let Some(url) = kind.install_url() {
                         row = row.child(
                             Button::new("install")
                                 .small()
                                 .primary()
+                                .icon(IconName::ExternalLink)
                                 .label("Cómo instalarlo")
                                 .on_click(move |_, _, cx| cx.open_url(url)),
                         );
                     }
                 } else if let Some(command) = kind.sign_in_command() {
+                    let signed_out = detected
+                        .as_ref()
+                        .is_some_and(|d| d.signed_in == Some(false));
                     row = row.child(
                         Button::new("sign-in")
                             .small()
-                            .when(
-                                detected
-                                    .as_ref()
-                                    .is_some_and(|d| d.signed_in == Some(false)),
-                                |b| b.primary(),
-                            )
-                            .label("Iniciar sesión")
+                            .when(signed_out, |b| b.primary())
+                            .when(!signed_out, |b| b.outline())
+                            .icon(IconName::SquareTerminal)
+                            .label(if signed_out {
+                                "Iniciar sesión"
+                            } else {
+                                "Cambiar de cuenta"
+                            })
                             .tooltip(format!("Abre una terminal con «{command}»"))
                             .on_click(cx.listener(move |this, _, _, _| this.sign_in(kind))),
                     );
@@ -566,43 +602,58 @@ impl SettingsView {
                 row = row.child(
                     Button::new("detect")
                         .small()
-                        .ghost()
+                        .outline()
+                        .icon(IconName::RefreshCw)
                         .label(if card.detecting {
                             "Buscando…"
                         } else {
-                            "Detectar de nuevo"
+                            "Volver a comprobar"
                         })
                         .disabled(card.detecting)
                         .on_click(cx.listener(move |this, _, _, cx| this.detect(&id2, cx))),
                 );
-                body = body.child(row);
+                let mut account = v_flex().gap_2().child(ui::label("Programa y cuenta"));
+                if let Some(warning) = detected.as_ref().and_then(|d| d.warning.clone()) {
+                    account = account.child(ui::callout(Tone::Warning, warning));
+                }
+                body = body.child(account.child(row));
             }
 
             if url_placeholder(kind).is_some() {
-                body = body.child(field("Dirección", Input::new(&card.base_url).small()));
+                body = body.child(ui::field(
+                    "Dirección",
+                    Input::new(&card.base_url).small(),
+                    None,
+                ));
             }
             if takes_key(kind) {
-                let label = if card.has_key {
-                    "Clave (guardada en el almacén de Windows; pega otra para cambiarla)"
+                let hint = if card.has_key {
+                    "Guardada en el almacén de credenciales de Windows. Pega otra y pulsa Enter \
+                     para cambiarla."
                 } else if kind == ProviderKind::OpenAiCompatible {
-                    "Clave (si el servicio la pide; los modelos locales no)"
+                    "Solo si el servicio la pide; los modelos locales no la necesitan. Pulsa \
+                     Enter para guardarla."
                 } else {
-                    "Clave"
+                    "Pulsa Enter para guardarla."
                 };
-                body = body.child(field(label, Input::new(&card.api_key).small()));
+                body = body.child(ui::field(
+                    "Clave",
+                    Input::new(&card.api_key).small(),
+                    Some(hint.into()),
+                ));
             }
 
             // Model, with the provider's list when it has one.
             let id2 = id.clone();
-            body = body.child(field(
-                "Modelo predeterminado (cada tarea puede usar otro)",
+            let mut model = v_flex().gap_2().child(ui::field(
+                "Modelo predeterminado",
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&card.model).small()))
                     .child(
                         Button::new("models")
                             .small()
-                            .ghost()
+                            .outline()
                             .label(if card.loading_models {
                                 "Cargando…"
                             } else {
@@ -613,80 +664,82 @@ impl SettingsView {
                                 cx.listener(move |this, _, _, cx| this.load_models(&id2, cx)),
                             ),
                     ),
+                Some(
+                    "Lo usan las tareas que no eligen otro modelo en «Qué modelo hace qué».".into(),
+                ),
             ));
             match &card.models {
                 Some(Ok(models)) if models.is_empty() => {
-                    body = body.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("No ofrece una lista; escribe el nombre del modelo."),
-                    );
+                    model = model.child(ui::help(
+                        "Este proveedor no ofrece una lista: escribe el nombre del modelo.",
+                    ));
                 }
                 Some(Ok(models)) => {
                     let current = config.model.clone();
-                    body = body.child(h_flex().flex_wrap().gap_1().children(
+                    model = model.child(h_flex().flex_wrap().gap_1p5().children(
                         models.iter().take(MAX_MODELS).enumerate().map(|(i, m)| {
                             let id = id.clone();
-                            let model = m.id.clone();
-                            let label = match m.vision {
-                                Some(true) => format!("{} · imágenes", m.name),
-                                _ => m.name.clone(),
-                            };
-                            Button::new(("model", i))
-                                .small()
-                                .ghost()
-                                .label(label)
-                                .selected(current.as_deref() == Some(m.id.as_str()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick_model(&id, model.clone(), window, cx)
-                                }))
+                            let value = m.id.clone();
+                            ui::choice_chip(
+                                ("model", i),
+                                model_label(m),
+                                current.as_deref() == Some(m.id.as_str()),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.pick_model(&id, value.clone(), window, cx)
+                                }),
+                            )
                         }),
                     ));
                 }
                 Some(Err(e)) => {
-                    body = body.child(
-                        div()
-                            .text_xs()
-                            .text_color(danger)
-                            .child(format!("No se pudo leer la lista: {e}")),
-                    );
+                    model = model.child(ui::callout(
+                        Tone::Danger,
+                        format!("No se pudo leer la lista: {e}"),
+                    ));
                 }
                 None => {}
             }
+            body = body.child(model);
 
             let levels = efforts(kind);
             if !levels.is_empty() {
                 let current = config.effort.clone();
-                let mut row = h_flex().gap_1().child({
+                let mut items = vec![{
                     let id = id.clone();
-                    Button::new("effort-default")
-                        .small()
-                        .ghost()
-                        .label("Predeterminado")
-                        .selected(current.is_none())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    ui::Segment::new(
+                        "Del programa",
+                        current.is_none(),
+                        cx.listener(move |this, _, _, cx| {
                             this.update(&id, cx, |c| c.effort = None)
-                        }))
-                });
+                        }),
+                    )
+                }];
                 for (value, label) in levels {
                     let id = id.clone();
-                    row = row.child(
-                        Button::new(*value)
-                            .small()
-                            .ghost()
-                            .label(*label)
-                            .selected(current.as_deref() == Some(*value))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update(&id, cx, |c| c.effort = Some((*value).into()))
-                            })),
-                    );
+                    items.push(ui::Segment::new(
+                        *label,
+                        current.as_deref() == Some(*value),
+                        cx.listener(move |this, _, _, cx| {
+                            this.update(&id, cx, |c| c.effort = Some((*value).into()))
+                        }),
+                    ));
                 }
-                body = body.child(field("Esfuerzo predeterminado", row));
+                body = body.child(ui::field(
+                    "Esfuerzo predeterminado",
+                    div().child(ui::segmented(
+                        SharedString::from(format!("effort-{id}")),
+                        items,
+                    )),
+                    Some(
+                        "Cuánto razona el modelo antes de responder: más esfuerzo, más lento."
+                            .into(),
+                    ),
+                ));
             }
 
             if kind == ProviderKind::OpenAiCompatible {
-                body = body.child(div().text_xs().text_color(muted).child(
+                body = body.child(ui::callout(
+                    Tone::Warning,
                     "Experimental: los modelos locales (Ollama, LM Studio…) y este adaptador \
                      todavía no se han probado con un análisis completo.",
                 ));
@@ -706,24 +759,36 @@ impl SettingsView {
             let (id_default, id_test) = (id.clone(), id.clone());
             body = body.child(
                 h_flex()
+                    .pt_3()
                     .gap_2()
-                    .flex_wrap()
-                    .child(
+                    .items_center()
+                    .border_t_1()
+                    .border_color(ui::line())
+                    .child(if is_default {
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_sm()
+                            .text_color(ui::accent_strong())
+                            .child(ui::icon(IconName::CircleCheck, ui::accent()))
+                            .child("Es el proveedor predeterminado")
+                            .into_any_element()
+                    } else {
                         Button::new("use-default")
                             .small()
+                            .outline()
                             .label("Usar como predeterminado")
-                            .tooltip("Hace todas las tareas a las que no les elijas otro proveedor")
-                            .selected(is_default)
-                            .when(!is_default, |b| b.primary())
+                            .tooltip("Hará todas las tareas a las que no les elijas otro proveedor")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.make_default(&id_default, window, cx)
-                            })),
-                    )
+                            }))
+                            .into_any_element()
+                    })
                     .child(div().flex_1())
                     .child(
                         Button::new("test")
                             .small()
-                            .ghost()
+                            .outline()
                             .label(if card.testing {
                                 "Probando…"
                             } else {
@@ -734,32 +799,32 @@ impl SettingsView {
                     ),
             );
             match &card.test {
-                Some(Ok(msg)) => {
-                    body = body.child(div().text_xs().text_color(success).child(msg.clone()))
-                }
-                Some(Err(e)) => {
-                    body = body.child(div().text_xs().text_color(danger).child(e.clone()))
-                }
+                Some(Ok(msg)) => body = body.child(ui::callout(Tone::Success, msg.clone())),
+                Some(Err(e)) => body = body.child(ui::callout(Tone::Danger, e.clone())),
                 None => {}
             }
         }
 
         v_flex()
-            .p_3()
-            .rounded_lg()
+            .w_full()
+            .rounded_xl()
+            .overflow_hidden()
             .border_1()
-            .border_color(if open { primary } else { border })
+            .border_color(if open { ui::accent_line() } else { ui::line() })
+            .bg(ui::surface())
+            .when(open, |el| el.shadow_sm())
             .child(header)
             .when(open, |el| el.child(body))
             .into_any_element()
     }
 }
 
-fn field(label: &str, control: impl IntoElement) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(div().text_xs().child(label.to_string()))
-        .child(control)
+/// "Sonnet (el más reciente) · ve imágenes".
+pub(super) fn model_label(m: &ModelInfo) -> String {
+    match m.vision {
+        Some(true) => format!("{} · ve imágenes", m.name),
+        _ => m.name.clone(),
+    }
 }
 
 impl SettingsView {
@@ -767,59 +832,86 @@ impl SettingsView {
         let cards: Vec<AnyElement> = (0..self.cards.len())
             .map(|i| self.render_card(i, cx))
             .collect();
-        let muted = cx.theme().muted_foreground;
-        let ocr = self.settings.ocr_language.clone();
-        let ocr_button = |id: &'static str, label: &'static str, value: Option<&'static str>| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .selected(ocr.as_deref() == value)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.ocr_language = value.map(Into::into);
-                    this.save(cx);
-                }))
-        };
         v_flex()
             .gap_4()
-            .child(div().text_sm().text_color(muted).child(
-                "Con Claude Code, Codex, OpenCode o Antigravity se usa tu suscripción: \
-                 Inkora ejecuta el programa instalado con tu sesión, sin claves. \
-                 También puedes usar una API o un modelo local.",
+            .child(ui::section(
+                "Proveedores",
+                Some(
+                    "Con Claude Code, Codex, OpenCode o Antigravity se usa tu suscripción: \
+                     Inkora ejecuta el programa instalado con tu sesión, sin claves. Abre uno \
+                     para iniciar sesión, elegir su modelo o probarlo.",
+                ),
             ))
+            .when(self.settings.text.is_none(), |el| {
+                el.child(ui::callout(
+                    Tone::Warning,
+                    "Todavía no hay un proveedor predeterminado: abre uno de los que dicen                      «Listo» y pulsa «Usar como predeterminado».",
+                ))
+            })
             .child(v_flex().gap_2().children(cards))
+            .into_any_element()
+    }
+
+    fn render_privacy(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ocr = self.settings.ocr_language.clone();
+        let ocr_item = |label: &'static str, value: Option<&'static str>| {
+            ui::Segment::new(
+                label,
+                ocr.as_deref() == value,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.ocr_language = value.map(Into::into);
+                    this.save(cx);
+                }),
+            )
+        };
+        let ocr_items = vec![
+            ocr_item("El de Windows", None),
+            ocr_item("Español", Some("es")),
+            ocr_item("Inglés", Some("en-US")),
+        ];
+        v_flex()
+            .gap_4()
+            .child(ui::section(
+                "Privacidad y lectura de pantalla",
+                Some("Qué sale del equipo y cómo se lee el texto de las capturas."),
+            ))
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Privacidad y lectura de pantalla"),
-                    )
-                    .child(
-                        Checkbox::new("local-only")
-                            .label("Solo local (experimental): nada sale del equipo")
-                            .checked(self.settings.local_only)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.local_only = *checked;
-                                this.save(cx);
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .mr_2()
-                                    .child("Idioma del texto en pantalla (OCR):"),
-                            )
-                            .child(ocr_button("ocr-auto", "El de Windows", None))
-                            .child(ocr_button("ocr-es", "Español", Some("es")))
-                            .child(ocr_button("ocr-en", "Inglés", Some("en-US"))),
-                    ),
+                ui::card().child(
+                    h_flex()
+                        .gap_4()
+                        .items_center()
+                        .child(ui::card_title(
+                            "Solo local (experimental)",
+                            Some(
+                                "Nada sale del equipo: solo se usan modelos locales \
+                                 (proveedor «Compatible con OpenAI» con una dirección local). \
+                                 Las tareas con un proveedor en la nube esperan.",
+                            ),
+                        ))
+                        .child(
+                            Switch::new("local-only")
+                                .checked(self.settings.local_only)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.settings.local_only = *checked;
+                                    this.save(cx);
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                ui::card().child(
+                    h_flex()
+                        .gap_4()
+                        .items_center()
+                        .child(ui::card_title(
+                            "Idioma del texto en pantalla",
+                            Some(
+                                "Inkora lee el texto de las capturas (OCR) para saber qué \
+                                 cambió en cada momento. Elige el idioma de lo que se ve.",
+                            ),
+                        ))
+                        .child(ui::segmented("ocr", ocr_items)),
+                ),
             )
             .into_any_element()
     }
@@ -830,60 +922,85 @@ impl Render for SettingsView {
         let content = match self.page {
             Page::Tasks => self.render_tasks(cx),
             Page::Providers => self.render_providers(cx),
+            Page::Privacy => self.render_privacy(cx),
         };
         let page = self.page;
-        let tab = |id: &'static str, label: &'static str, which: Page| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .selected(page == which)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.page = which;
-                    cx.notify();
-                }))
+        let tab = |label: &'static str, icon: IconName, which: Page| {
+            ui::TabItem::new(
+                label,
+                page == which,
+                cx.listener(move |this, _, _, cx| this.show_page(which, cx)),
+            )
+            .icon(icon)
         };
-        let tabs = h_flex()
-            .gap_1()
-            .child(tab("page-tasks", "Qué modelo hace qué", Page::Tasks))
-            .child(tab("page-providers", "Proveedores", Page::Providers));
-        let theme = cx.theme();
+        let tabs = ui::tabs(
+            "settings-tabs",
+            vec![
+                tab(
+                    "Qué modelo hace qué",
+                    IconName::LayoutDashboard,
+                    Page::Tasks,
+                ),
+                tab("Proveedores", IconName::Bot, Page::Providers),
+                tab("Privacidad", IconName::Eye, Page::Privacy),
+            ],
+        );
 
         v_flex()
-            .id("ai-settings")
             .size_full()
-            .overflow_y_scroll()
+            .bg(ui::canvas())
             .child(
                 v_flex()
-                    .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .gap_4()
-                    .p_6()
+                    .bg(ui::surface())
                     .child(
                         h_flex()
+                            .gap_3()
                             .items_center()
+                            .px_4()
+                            .pt_3()
+                            .child(
+                                Button::new("close-settings")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowLeft)
+                                    .label("Volver")
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            )
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xl()
+                                    .text_lg()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Ajustes de IA"),
                             )
                             .child(
-                                Button::new("close-settings")
-                                    .primary()
-                                    .label("Listo")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(ui::icon(IconName::Check, ui::text_faint()))
+                                    .child(ui::help("Los cambios se guardan solos")),
                             ),
                     )
-                    .child(tabs)
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|e| div().text_sm().text_color(theme.danger).child(e)),
-                    )
-                    .child(content),
+                    .child(div().mt_2().child(tabs)),
+            )
+            .child(
+                v_flex()
+                    .id("ai-settings")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(860.))
+                            .mx_auto()
+                            .gap_4()
+                            .px_6()
+                            .py_6()
+                            .children(self.error.clone().map(|e| ui::callout(Tone::Danger, e)))
+                            .child(content),
+                    ),
             )
     }
 }

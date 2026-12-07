@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
@@ -23,9 +23,11 @@ use inkora_store::OutputRow;
 
 use crate::SharedStore;
 use crate::jobs::{JobState, Jobs, JobsEvent, describe_step};
+use crate::session_view::SIDE_W;
+use crate::ui::{self, Tone};
 
-/// Screenshot width: the side panel (380 px) minus padding and border.
-const IMAGE_W: f32 = 354.;
+/// Screenshot width: the side panel minus its padding (16 px a side) and border.
+const IMAGE_W: f32 = SIDE_W - 35.;
 
 pub enum AiPanelEvent {
     Seek(MediaTime),
@@ -68,7 +70,8 @@ pub struct AiPanel {
     selected: Option<(OutputKind, String)>,
     /// Plan for the current instructions, if one was made.
     plan: Option<BriefPlan>,
-    provider: Option<String>,
+    /// Each distinct provider · model doing a task.
+    who: Vec<String>,
     status: Option<SharedString>,
     exported: Option<PathBuf>,
     error: Option<SharedString>,
@@ -103,7 +106,7 @@ impl AiPanel {
             outputs: Vec::new(),
             selected: None,
             plan: None,
-            provider: None,
+            who: Vec::new(),
             status: None,
             exported: None,
             error: None,
@@ -146,7 +149,7 @@ impl AiPanel {
                 }
             }
         }
-        self.provider = (!who.is_empty()).then(|| who.join(" + "));
+        self.who = who;
         drop(store);
 
         let still_there = self.selected.as_ref().is_some_and(|(kind, title)| {
@@ -334,19 +337,11 @@ fn rich(text: &str, code_bg: Hsla) -> StyledText {
 
 impl AiPanel {
     fn chip(&self, id: usize, t: MediaTime, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let hover = theme.muted;
-        div()
-            .id(("t", id))
-            .flex_none()
-            .px_1()
-            .rounded_sm()
-            .text_xs()
-            .text_color(theme.primary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .child(t.to_string())
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(AiPanelEvent::Seek(t))))
+        ui::time_chip(
+            ("t", id),
+            t,
+            cx.listener(move |_, _, _, cx| cx.emit(AiPanelEvent::Seek(t))),
+        )
     }
 
     fn button(
@@ -357,8 +352,28 @@ impl AiPanel {
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Button {
         let b = Button::new(id).small().label(label);
-        let b = if primary { b.primary() } else { b.ghost() };
+        let b = if primary { b.primary() } else { b.outline() };
         b.on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+    }
+
+    fn settings_button(cx: &mut Context<Self>) -> Button {
+        Button::new("ai-settings")
+            .small()
+            .outline()
+            .icon(IconName::Settings)
+            .label("Modelos")
+            .tooltip("Qué proveedor y modelo hace cada tarea")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(AiPanelEvent::OpenSettings)))
+    }
+
+    /// Who does the work, as tags.
+    fn who(&self) -> impl IntoElement + use<> {
+        h_flex()
+            .flex_wrap()
+            .gap_1()
+            .items_center()
+            .child(ui::help("Con"))
+            .children(self.who.iter().map(|w| ui::tag(w.clone(), Tone::Neutral)))
     }
 
     fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -366,27 +381,11 @@ impl AiPanel {
         let state = jobs.analysis(self.session).cloned();
         let transcribing = jobs.state(self.session).is_some_and(JobState::is_active);
         let start_error = jobs.start_error.clone();
-        let theme = cx.theme();
-        let (muted, danger, warning) = (theme.muted_foreground, theme.danger, theme.warning);
-        let text = |s: String| div().flex_1().text_sm().child(s);
-        let hint = move |s: String| div().text_xs().text_color(muted).child(s);
+        let actions = || h_flex().gap_2().items_center().child(div().flex_1());
 
         if let Some(e) = start_error {
-            return div()
-                .text_sm()
-                .text_color(danger)
-                .child(e)
-                .into_any_element();
+            return ui::callout(Tone::Danger, e).into_any_element();
         }
-        let settings = Button::new("ai-settings")
-            .small()
-            .ghost()
-            .label("Ajustes de IA")
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(AiPanelEvent::OpenSettings)));
-        let provider = self
-            .provider
-            .clone()
-            .unwrap_or_else(|| "ninguno elegido".into());
 
         match state {
             Some(JobState::Queued) => v_flex()
@@ -395,15 +394,23 @@ impl AiPanel {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(text(if transcribing {
-                            "Esperando a la transcripción para analizar…".into()
-                        } else {
-                            "En cola para analizar…".into()
-                        }))
+                        .child(ui::icon(IconName::LoaderCircle, ui::accent()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if transcribing {
+                                    "Esperando a que termine la transcripción…"
+                                } else {
+                                    "En cola para analizar…"
+                                }),
+                        )
                         .child(Self::button("ai-stop", "Detener", false, cx, |this, cx| {
                             this.stop(cx)
                         })),
                 )
+                .child(self.who())
                 .into_any_element(),
             Some(JobState::Running { step, fraction }) => v_flex()
                 .gap_2()
@@ -411,11 +418,19 @@ impl AiPanel {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(text(describe_step(&step)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(describe_step(&step)),
+                        )
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(muted)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::accent())
                                 .child(format!("{:.0} %", fraction * 100.0)),
                         )
                         .child(Self::button("ai-stop", "Detener", false, cx, |this, cx| {
@@ -423,20 +438,19 @@ impl AiPanel {
                         })),
                 )
                 .child(Progress::new("ai-progress").value(fraction * 100.0))
-                .child(hint(format!(
-                    "Con {provider}. Sigue en segundo plano; lo ya hecho se conserva."
-                )))
+                .child(self.who())
+                .child(ui::help(
+                    "Sigue en segundo plano aunque cambies de sesión; lo ya hecho se conserva.",
+                ))
                 .into_any_element(),
             Some(JobState::Paused { until, reason }) => v_flex()
                 .gap_2()
-                .child(text(format!(
-                    "En pausa: {reason}. Sigue sola {}.",
-                    until_text(until)
-                )))
+                .child(ui::callout(
+                    Tone::Neutral,
+                    format!("En pausa: {reason}. Sigue sola {}.", until_text(until)),
+                ))
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1())
+                    actions()
                         .child(Self::button("ai-stop", "Detener", false, cx, |this, cx| {
                             this.stop(cx)
                         }))
@@ -454,12 +468,10 @@ impl AiPanel {
             }
             Some(JobState::Waiting(reason)) => v_flex()
                 .gap_2()
-                .child(div().text_sm().text_color(warning).child(reason))
+                .child(ui::callout(Tone::Warning, reason))
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1())
-                        .child(settings)
+                    actions()
+                        .child(Self::settings_button(cx))
                         .child(Self::button(
                             "ai-retry",
                             "Reintentar",
@@ -471,17 +483,13 @@ impl AiPanel {
                 .into_any_element(),
             Some(JobState::Failed(error)) => v_flex()
                 .gap_2()
+                .child(ui::callout(
+                    Tone::Danger,
+                    format!("No se pudo analizar: {error}"),
+                ))
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(danger)
-                        .child(format!("No se pudo analizar: {error}")),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1())
-                        .child(settings)
+                    actions()
+                        .child(Self::settings_button(cx))
                         .child(Self::button(
                             "ai-retry",
                             "Reintentar",
@@ -491,63 +499,89 @@ impl AiPanel {
                         )),
                 )
                 .into_any_element(),
-            Some(JobState::Cancelled { .. }) => h_flex()
+            Some(JobState::Cancelled { .. }) => v_flex()
                 .gap_2()
-                .items_center()
-                .child(text("Análisis detenido.".into()))
-                .child(Self::button(
+                .child(ui::callout(
+                    Tone::Neutral,
+                    "Análisis detenido. Al reanudarlo sigue donde quedó.",
+                ))
+                .child(actions().child(Self::button(
                     "ai-resume",
                     "Reanudar",
                     true,
                     cx,
                     |this, cx| this.analyze(false, cx),
-                ))
+                )))
                 .into_any_element(),
             Some(JobState::Done) if self.has_outputs() => h_flex()
                 .gap_2()
                 .items_center()
                 .child(
-                    div()
+                    h_flex()
                         .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Proveedor: {provider}")),
+                        .gap_1p5()
+                        .items_center()
+                        .child(ui::icon(
+                            IconName::CircleCheck,
+                            ui::Tone::Success.colors().0,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Análisis listo"),
+                        ),
                 )
-                .child(settings)
+                .child(Self::settings_button(cx))
                 .child(
-                    Self::button("ai-redo", "Volver a analizar", false, cx, |this, cx| {
-                        this.analyze(true, cx)
-                    })
-                    .tooltip("Rehace todo con las instrucciones y el proveedor actuales"),
+                    Button::new("ai-redo")
+                        .small()
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label("Rehacer")
+                        .tooltip("Vuelve a analizar con las instrucciones y los modelos actuales")
+                        .on_click(cx.listener(|this, _, _, cx| this.analyze(true, cx))),
                 )
                 .into_any_element(),
             // Never analyzed.
             _ => v_flex()
-                .gap_2()
-                .child(div().text_sm().child(
-                    "La IA marca capítulos y momentos clave, mira la pantalla en cada \
-                     cambio y escribe un resumen y una guía paso a paso con capturas. \
-                     Sigue tus instrucciones si las escribiste.",
-                ))
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Analiza el video con IA"),
+                        )
+                        .child(div().text_sm().text_color(ui::text_soft()).child(
+                            "Marca capítulos y momentos clave, mira la pantalla en cada cambio y \
+                             escribe un resumen y una guía paso a paso con capturas, siguiendo \
+                             tus instrucciones si las escribiste.",
+                        )),
+                )
+                .child(if self.who.is_empty() {
+                    ui::callout(
+                        Tone::Warning,
+                        "Elige primero un proveedor de IA en «Modelos».",
+                    )
+                    .into_any_element()
+                } else {
+                    self.who().into_any_element()
+                })
                 .child(
                     h_flex()
                         .gap_2()
-                        .items_center()
+                        .child(Self::settings_button(cx))
+                        .child(div().flex_1())
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("Proveedor: {provider}")),
-                        )
-                        .child(settings)
-                        .child(
-                            Self::button("ai-start", "Analizar", true, cx, |this, cx| {
-                                this.analyze(false, cx)
-                            })
-                            .disabled(self.provider.is_none()),
+                            Button::new("ai-start")
+                                .primary()
+                                .icon(IconName::Play)
+                                .label("Analizar")
+                                .disabled(self.who.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.analyze(false, cx))),
                         ),
                 )
                 .into_any_element(),
@@ -558,22 +592,15 @@ impl AiPanel {
         let Some(plan) = &self.plan else {
             return div().into_any_element();
         };
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let heading = |s: &str| {
-            div()
-                .mt_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(s.to_uppercase())
-        };
+        let heading = |s: &str| div().mt_1().child(ui::label(s.to_string()));
         let bullets = |items: &[String]| {
-            v_flex().gap_0p5().children(
-                items
-                    .iter()
-                    .map(|i| div().text_sm().child(format!("• {i}"))),
-            )
+            v_flex().gap_1().children(items.iter().map(|i| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().text_sm().text_color(ui::accent()).child("•"))
+                    .child(div().flex_1().min_w_0().text_sm().child(i.clone()))
+            }))
         };
         let outputs: Vec<String> = plan
             .outputs
@@ -593,17 +620,23 @@ impl AiPanel {
             })
             .collect();
 
-        v_flex()
-            .gap_1()
+        ui::card()
             .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.primary)
+            .gap_2()
+            .border_color(ui::accent_line())
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Así entendí tus instrucciones"),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(ui::icon(IconName::Bot, ui::accent()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Así entendí tus instrucciones"),
+                    )
+                    .child(ui::tag("Te espera", Tone::Warning)),
             )
             .child(div().text_sm().child(plan.understanding.clone()))
             .when(!plan.focus.is_empty(), |el| {
@@ -620,14 +653,11 @@ impl AiPanel {
             .when(!plan.questions.is_empty(), |el| {
                 el.child(heading("Dudas")).child(bullets(&plan.questions))
             })
-            .child(
-                div().mt_1().text_xs().text_color(muted).child(
-                    "Si algo no es así, corrige las instrucciones y guárdalas: rehago el plan.",
-                ),
-            )
+            .child(ui::help(
+                "Si algo no es así, corrige tus instrucciones arriba y guárdalas: rehago el plan.",
+            ))
             .child(
                 h_flex()
-                    .mt_1()
                     .gap_2()
                     .child(div().flex_1())
                     .child(Self::button("ai-stop", "Detener", false, cx, |this, cx| {
@@ -645,58 +675,55 @@ impl AiPanel {
     }
 
     fn render_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let selected = self.selected.clone();
-        let tabs = self.outputs.iter().enumerate().map(|(i, o)| {
-            let key = (o.row.kind, o.row.title.clone());
-            let is = selected
-                .as_ref()
-                .is_some_and(|(k, t)| *k == key.0 && same_title(&o.row, *k, t));
-            Button::new(("output", i))
-                .small()
-                .ghost()
-                .label(o.label.clone())
-                .selected(is)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(key.clone());
-                    this.scroll.scroll_to_item(0);
-                    cx.notify();
-                }))
-        });
+        let items = self
+            .outputs
+            .iter()
+            .map(|o| {
+                let key = (o.row.kind, o.row.title.clone());
+                let is = selected
+                    .as_ref()
+                    .is_some_and(|(k, t)| *k == key.0 && same_title(&o.row, *k, t));
+                ui::Segment::new(
+                    o.label.clone(),
+                    is,
+                    cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(key.clone());
+                        this.scroll.scroll_to_item(0);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
         let export =
             |id: &'static str, label: &'static str, format: Format| {
-                Button::new(id).small().ghost().label(label).on_click(
+                Button::new(id).xsmall().outline().label(label).on_click(
                     cx.listener(move |this, _, window, cx| this.export(format, window, cx)),
                 )
             };
         v_flex()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .gap_2()
+            .px_4()
+            .py_3()
             .border_b_1()
-            .border_color(theme.border)
-            .child(h_flex().flex_wrap().gap_1().children(tabs))
+            .border_color(ui::line())
+            .child(ui::label("RESULTADOS"))
+            .child(ui::segmented("outputs", items))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .px_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Exportar"),
-                    )
-                    .child(export("export-md", "Markdown", Format::Markdown))
+                    .child(ui::icon(IconName::ExternalLink, ui::text_faint()))
+                    .child(ui::help("Exportar como"))
+                    .child(export("export-docx", "Word", Format::Docx))
                     .child(export("export-html", "HTML", Format::Html))
-                    .child(export("export-docx", "Word", Format::Docx)),
+                    .child(export("export-md", "Markdown", Format::Markdown)),
             )
     }
 
     fn render_document(&self, doc: &Document, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let (muted, code_bg, border) = (theme.muted_foreground, theme.muted, theme.border);
+        let code_bg = ui::sunken();
+        let muted = ui::text_faint();
         let mut chip_id = 0usize;
         let mut next_chip = || {
             chip_id += 1;
@@ -704,33 +731,44 @@ impl AiPanel {
         };
         let mut out: Vec<AnyElement> = vec![
             div()
-                .text_lg()
+                .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(doc.title.clone())
                 .into_any_element(),
         ];
         for block in &doc.blocks {
             let el = match block {
-                Block::Heading { level, text, t } => h_flex()
-                    .mt_2()
-                    .gap_2()
-                    .items_baseline()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .map(|d| {
-                                if *level <= 2 {
-                                    d.text_base()
-                                } else {
-                                    d.text_sm()
-                                }
-                            })
-                            .child(rich(text, code_bg)),
-                    )
-                    .children(t.map(|t| self.chip(next_chip(), t, cx)))
-                    .into_any_element(),
+                Block::Heading { level, text, t } => {
+                    // Guide steps ("3. Title") get a round number.
+                    let step = text
+                        .split_once(". ")
+                        .and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest)));
+                    let (number, title) = match step {
+                        Some((n, rest)) => (Some(n), rest),
+                        None => (None, text.as_str()),
+                    };
+                    h_flex()
+                        .mt_3()
+                        .gap_2()
+                        .items_center()
+                        .children(number.map(ui::step_number))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .map(|d| {
+                                    if *level <= 2 {
+                                        d.text_base()
+                                    } else {
+                                        d.text_sm()
+                                    }
+                                })
+                                .child(rich(title, code_bg)),
+                        )
+                        .children(t.map(|t| self.chip(next_chip(), t, cx)))
+                        .into_any_element()
+                }
                 Block::Paragraph { text, t } => h_flex()
                     .gap_2()
                     .items_start()
@@ -739,12 +777,13 @@ impl AiPanel {
                             .flex_1()
                             .min_w_0()
                             .text_sm()
+                            .line_height(px(21.))
                             .child(rich(text, code_bg)),
                     )
                     .children(t.map(|t| self.chip(next_chip(), t, cx)))
                     .into_any_element(),
                 Block::List { items, ordered } => v_flex()
-                    .gap_1()
+                    .gap_2()
                     .children(items.iter().enumerate().map(|(i, item)| {
                         let mark = if *ordered {
                             format!("{}.", i + 1)
@@ -754,7 +793,14 @@ impl AiPanel {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(div().flex_none().text_sm().text_color(muted).child(mark))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(px(14.))
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(mark),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -769,16 +815,18 @@ impl AiPanel {
                     let id = next_chip();
                     let seek = *t;
                     v_flex()
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             div()
                                 .id(("shot", id))
                                 .w_full()
-                                .rounded_md()
+                                .rounded_lg()
                                 .overflow_hidden()
                                 .border_1()
-                                .border_color(border)
-                                .when(seek.is_some(), |d| d.cursor_pointer())
+                                .border_color(ui::line())
+                                .when(seek.is_some(), |d| {
+                                    d.cursor_pointer().hover(|s| s.border_color(ui::accent()))
+                                })
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     if let Some(t) = seek {
                                         cx.emit(AiPanelEvent::Seek(t));
@@ -789,14 +837,8 @@ impl AiPanel {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(caption.clone()),
-                                )
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(ui::help(caption.clone())))
                                 .children(t.map(|t| self.chip(next_chip(), t, cx))),
                         )
                         .into_any_element()
@@ -828,8 +870,6 @@ impl Render for AiPanel {
             .current()
             .map(|s| s.doc.clone())
             .map(|doc| self.render_document(&doc, cx));
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let exported = self.exported.clone();
 
         v_flex()
@@ -838,34 +878,32 @@ impl Render for AiPanel {
             .child(
                 v_flex()
                     .gap_2()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(ui::line())
                     .child(status)
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|e| div().text_xs().text_color(theme.danger).child(e)),
-                    )
+                    .children(self.error.clone().map(|e| ui::callout(Tone::Danger, e)))
                     .children(self.status.clone().map(|s| {
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(s),
-                            )
-                            .children(exported.map(|path| {
-                                Button::new("open-export")
-                                    .small()
-                                    .ghost()
-                                    .label("Abrir")
-                                    .on_click(move |_, _, cx| cx.open_with_system(&path))
-                            }))
+                        let tone = if exported.is_some() {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        };
+                        ui::callout(
+                            tone,
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().child(s))
+                                .children(exported.map(|path| {
+                                    Button::new("open-export")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Abrir")
+                                        .on_click(move |_, _, cx| cx.open_with_system(&path))
+                                })),
+                        )
                     })),
             )
             .children(selector)
@@ -877,8 +915,8 @@ impl Render for AiPanel {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .gap_2()
-                    .px_3()
-                    .py_3()
+                    .px_4()
+                    .py_4()
                     .children(body.into_iter().flatten()),
             )
     }

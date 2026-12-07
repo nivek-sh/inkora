@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, Context, Entity, EventEmitter, FontWeight, IntoElement, MouseButton,
@@ -26,11 +26,14 @@ use crate::ai_panel::{AiPanel, AiPanelEvent};
 use crate::child_window::ChildWindow;
 use crate::jobs::{JobState, Jobs};
 use crate::transcript_panel::{TranscriptEvent, TranscriptPanel};
+use crate::ui::{self, Tone};
 
 /// How often the view reads the player's state.
 const POLL: Duration = Duration::from_millis(33);
 /// Clicking this close to a note marker on the timeline jumps to the note.
 const MARKER_SNAP_PX: f32 = 6.0;
+/// Width of the side panel (notes, transcript, AI).
+pub const SIDE_W: f32 = 400.;
 
 pub enum SessionEvent {
     /// Something shown in the session list changed (notes, duration).
@@ -206,7 +209,7 @@ impl SessionView {
             state: PlayerState::default(),
             composer,
             draft_t: None,
-            brief_open: brief.is_some(),
+            brief_open: false,
             brief,
             brief_input,
             brief_status: None,
@@ -495,43 +498,58 @@ impl SessionView {
     // ----- rendering ------------------------------------------------------
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
+        let folder = self.session.media.path.parent().map(|p| p.to_path_buf());
         h_flex()
             .gap_3()
             .px_4()
-            .py_2()
+            .py_3()
             .items_center()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(ui::line())
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .gap_0p5()
                     .child(
                         div()
                             .truncate()
+                            .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.session.title.clone()),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(self.describe_media()),
-                    ),
+                    .child(ui::help(self.describe_media()).truncate()),
             )
+            .children(folder.map(|dir| {
+                Button::new("open-folder")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .label("Carpeta del video")
+                    .tooltip(self.session.media.path.display().to_string())
+                    .on_click(move |_, _, cx| cx.open_with_system(&dir))
+            }))
             .child(
                 Button::new("delete-session")
                     .ghost()
                     .small()
-                    .label("Eliminar sesión")
+                    .icon(IconName::Delete)
+                    .label("Eliminar")
+                    .tooltip("Elimina la sesión con sus notas y resultados; el video no se toca")
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx))),
             )
     }
 
+    /// "grabacion.mp4 · 1920×1080 · 2 pistas de audio · 40:12".
     fn describe_media(&self) -> String {
-        let mut parts = vec![self.session.media.path.display().to_string()];
+        let name = self
+            .session
+            .media
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.session.media.path.display().to_string());
+        let mut parts = vec![name];
         if let Some(v) = self.tracks.iter().find(|t| t.kind == TrackKind::Video)
             && let (Some(w), Some(h)) = (v.width, v.height)
         {
@@ -544,6 +562,9 @@ impl SessionView {
             .count();
         if audio > 1 {
             parts.push(format!("{audio} pistas de audio"));
+        }
+        if let Some(d) = self.duration() {
+            parts.push(d.to_string());
         }
         parts.join(" · ")
     }
@@ -622,7 +643,6 @@ impl SessionView {
     }
 
     fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         let duration = self.duration().unwrap_or_default();
         let fraction = |t: MediaTime| {
             if duration.as_millis() == 0 {
@@ -634,20 +654,21 @@ impl SessionView {
         let markers = self.notes.iter().map(|note| {
             div()
                 .absolute()
-                .top_0()
+                .top(px(3.))
                 .left(relative(fraction(note.t)))
                 .ml(px(-1.5))
                 .w(px(3.))
-                .h_full()
+                .h(px(14.))
                 .rounded_sm()
-                .bg(theme.warning)
+                .bg(gpui_kit::rgb(0xf59e0b))
         });
         let bounds = self.timeline_bounds.clone();
+        let position = fraction(self.state.position);
 
         div()
             .id("timeline")
             .relative()
-            .h(px(18.))
+            .h(px(20.))
             .w_full()
             .cursor_pointer()
             .on_mouse_down(
@@ -662,36 +683,46 @@ impl SessionView {
             .child(
                 div()
                     .absolute()
-                    .top(px(6.))
+                    .top(px(7.))
                     .h(px(6.))
                     .w_full()
-                    .rounded_sm()
-                    .bg(theme.muted)
+                    .rounded_full()
+                    .bg(ui::line())
                     .child(
                         div()
                             .h_full()
-                            .w(relative(fraction(self.state.position)))
-                            .rounded_sm()
-                            .bg(theme.primary),
+                            .w(relative(position))
+                            .rounded_full()
+                            .bg(ui::accent()),
                     ),
             )
             .children(markers)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(relative(position))
+                    .ml(px(-7.))
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(ui::surface())
+                    .border_2()
+                    .border_color(ui::accent())
+                    .shadow_sm(),
+            )
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let timeline = self.render_timeline(cx);
-        let theme = cx.theme();
         let playing = self.player.is_some() && !self.state.paused;
-        let time = match self.duration() {
-            Some(d) => format!("{} / {d}", self.state.position),
-            None => self.state.position.to_string(),
-        };
+        let duration = self.duration();
         v_flex()
             .gap_2()
-            .px_3()
-            .py_2()
+            .px_4()
+            .pt_3()
+            .pb_3()
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(ui::line())
             .child(timeline)
             .child(
                 h_flex()
@@ -699,8 +730,10 @@ impl SessionView {
                     .items_center()
                     .child(
                         Button::new("back")
-                            .ghost()
+                            .outline()
+                            .small()
                             .label("−5 s")
+                            .tooltip("Retroceder 5 segundos")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.with_player(|p| p.seek_by(-5_000));
                                 cx.notify();
@@ -709,6 +742,11 @@ impl SessionView {
                     .child(
                         Button::new("play")
                             .primary()
+                            .icon(if playing {
+                                IconName::Pause
+                            } else {
+                                IconName::Play
+                            })
                             .label(if playing { "Pausa" } else { "Reproducir" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.with_player(Player::toggle);
@@ -717,65 +755,109 @@ impl SessionView {
                     )
                     .child(
                         Button::new("fwd")
-                            .ghost()
+                            .outline()
+                            .small()
                             .label("+5 s")
+                            .tooltip("Avanzar 5 segundos")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.with_player(|p| p.seek_by(5_000));
                                 cx.notify();
                             })),
                     )
                     .child(
-                        div()
-                            .ml_2()
+                        h_flex()
+                            .ml_3()
+                            .gap_1()
                             .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(time),
-                    ),
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.state.position.to_string()),
+                            )
+                            .children(duration.map(|d| {
+                                div().text_color(ui::text_faint()).child(format!("/ {d}"))
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when(!self.notes.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(3.))
+                                        .h(px(12.))
+                                        .rounded_sm()
+                                        .bg(gpui_kit::rgb(0xf59e0b)),
+                                )
+                                .child(ui::help("Notas en la línea de tiempo")),
+                        )
+                    }),
             )
     }
 
+    /// The instructions for the AI, at the top of the AI tab.
     fn render_brief(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let summary = match &self.brief {
-            Some(b) => format!("v{}", b.version),
-            None => "sin definir".into(),
+        let preview: SharedString = match &self.brief {
+            Some(b) => b
+                .text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or_default()
+                .to_string()
+                .into(),
+            None => "Opcional: qué hay en el video y qué esperas de la IA.".into(),
         };
-        v_flex()
-            .border_b_1()
-            .border_color(theme.border)
+        let open = self.brief_open;
+        let header = h_flex()
+            .id("brief-toggle")
+            .gap_2()
+            .px_3()
+            .py_2()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::canvas()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.brief_open = !this.brief_open;
+                cx.notify();
+            }))
+            .child(ui::icon(IconName::FileText, ui::accent()))
             .child(
-                h_flex()
-                    .id("brief-toggle")
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.muted))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.brief_open = !this.brief_open;
-                        cx.notify();
-                    }))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .w(px(12.))
-                            .child(if self.brief_open { "▾" } else { "▸" }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Instrucciones para la IA"),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Tus instrucciones para la IA"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(summary),
-                    ),
+                    .when(!open, |el| el.child(ui::help(preview).truncate())),
             )
-            .when(self.brief_open, |el| {
+            .children(
+                self.brief
+                    .as_ref()
+                    .map(|b| ui::tag(format!("versión {}", b.version), Tone::Neutral)),
+            )
+            .child(ui::icon(
+                if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                ui::text_faint(),
+            ));
+        v_flex()
+            .mx_3()
+            .mt_3()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(if open { ui::accent_line() } else { ui::line() })
+            .bg(ui::surface())
+            .child(header)
+            .when(open, |el| {
                 el.child(
                     v_flex()
                         .gap_2()
@@ -786,19 +868,21 @@ impl SessionView {
                             h_flex()
                                 .gap_2()
                                 .items_center()
+                                .child(div().flex_1().min_w_0().child(ui::help(
+                                    self.brief_status.clone().unwrap_or_else(|| {
+                                        "Guían el análisis: en qué fijarse, qué dejar fuera, \
+                                         qué documentos preparar."
+                                            .into()
+                                    }),
+                                )))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(self.brief_status.clone().unwrap_or_else(|| {
-                                            "Guían el análisis y las salidas (fase 3).".into()
-                                        })),
-                                )
-                                .child(
-                                    Button::new("save-brief").small().label("Guardar").on_click(
-                                        cx.listener(|this, _, _, cx| this.save_brief(cx)),
-                                    ),
+                                    Button::new("save-brief")
+                                        .small()
+                                        .primary()
+                                        .label("Guardar")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.save_brief(cx)),
+                                        ),
                                 ),
                         ),
                 )
@@ -806,7 +890,6 @@ impl SessionView {
     }
 
     fn render_notes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
         // The note the playhead is on (or just past) gets highlighted.
         let current = self
             .notes
@@ -814,24 +897,36 @@ impl SessionView {
             .checked_sub(1);
         let rows = self.notes.iter().enumerate().map(|(i, note)| {
             let (t, id) = (note.t, note.id);
+            let is_current = current == Some(i);
             v_flex()
                 .w_full()
-                .gap_1()
-                .py_1()
+                .gap_1p5()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(if is_current {
+                    ui::accent_line()
+                } else {
+                    ui::line()
+                })
+                .bg(if is_current {
+                    ui::accent_soft()
+                } else {
+                    ui::surface()
+                })
                 .child(
                     h_flex()
-                        .justify_between()
-                        .child(
-                            Button::new(("note-t", i))
-                                .label(note.t.to_string())
-                                .ghost()
-                                .xsmall()
-                                .tooltip("Ir a este instante")
-                                .on_click(cx.listener(move |this, _, _, cx| this.seek(t, cx))),
-                        )
+                        .items_center()
+                        .child(ui::time_chip(
+                            ("note-t", i),
+                            t,
+                            cx.listener(move |this, _, _, cx| this.seek(t, cx)),
+                        ))
+                        .child(div().flex_1())
                         .child(
                             Button::new(("note-del", i))
-                                .label("×")
+                                .icon(IconName::Delete)
                                 .ghost()
                                 .xsmall()
                                 .tooltip("Borrar nota")
@@ -840,29 +935,10 @@ impl SessionView {
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.muted)
-                        .border_1()
-                        .border_color(if current == Some(i) {
-                            theme.primary
-                        } else {
-                            theme.muted
-                        })
-                        .text_sm()
-                        .child(note.text.clone()),
-                )
+                .child(div().w_full().min_w_0().text_sm().child(note.text.clone()))
         });
 
-        let anchor = match self.draft_t {
-            Some(t) => format!("Se anclará a {t} · Enter guarda · Shift+Enter nueva línea"),
-            None => "Enter guarda · Shift+Enter nueva línea".into(),
-        };
+        let anchor = self.draft_t.unwrap_or(self.state.position);
 
         v_flex()
             .flex_1()
@@ -874,98 +950,84 @@ impl SessionView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.notes_scroll)
-                    .px_3()
-                    .py_2()
+                    .gap_2()
+                    .p_3()
                     .when(self.notes.is_empty(), |list| {
-                        list.child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("Las notas quedan ancladas al instante del video."),
-                        )
+                        list.child(ui::empty(
+                            IconName::FileText,
+                            "Todavía no hay notas",
+                            "Escribe abajo mientras ves el video: cada nota queda anclada al \
+                             instante en que empezaste a escribirla.",
+                        ))
                     })
                     .children(rows),
             )
             .children(
                 self.error
                     .clone()
-                    .map(|e| div().px_3().text_xs().text_color(theme.danger).child(e)),
+                    .map(|e| div().px_3().child(ui::callout(Tone::Danger, e))),
             )
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .p_3()
                     .border_t_1()
-                    .border_color(theme.border)
-                    .child(Textarea::new(&self.composer))
+                    .border_color(ui::line())
+                    .bg(ui::canvas())
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(anchor),
-                    ),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(ui::label("Nueva nota en"))
+                            .child(ui::tag(anchor.to_string(), Tone::Accent)),
+                    )
+                    .child(Textarea::new(&self.composer))
+                    .child(ui::help("Enter guarda · Shift+Enter cambia de línea")),
             )
     }
 }
 
 impl SessionView {
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let tab = |id: &'static str, label: String, which: Tab, current: Tab| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .selected(which == current)
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let current = self.tab;
+        let tab = |label: &'static str, which: Tab, badge: Option<(String, Tone)>| {
+            ui::TabItem::new(
+                label,
+                which == current,
+                cx.listener(move |this, _, _, cx| {
                     this.tab = which;
                     cx.notify();
-                }))
+                }),
+            )
+            .badge(badge)
         };
-        // The tab shows the transcription's progress while on the notes.
-        let transcript_label = match self.jobs_badge(cx) {
-            Some(badge) => format!("Transcripción · {badge}"),
-            None => "Transcripción".into(),
-        };
-        let ai_label = match self.ai_badge(cx) {
-            Some(badge) => format!("IA · {badge}"),
-            None => "IA".into(),
-        };
-        h_flex()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(tab(
-                "tab-notes",
-                format!("Notas ({})", self.notes.len()),
-                Tab::Notes,
-                self.tab,
-            ))
-            .child(tab(
-                "tab-transcript",
-                transcript_label,
-                Tab::Transcript,
-                self.tab,
-            ))
-            .child(tab("tab-ai", ai_label, Tab::Ai, self.tab))
+        let notes = (!self.notes.is_empty()).then(|| (self.notes.len().to_string(), Tone::Neutral));
+        let transcript = self.jobs_badge(cx).map(|b| (b, Tone::Accent));
+        let ai = self.ai_badge(cx);
+        ui::tabs(
+            "session-tabs",
+            vec![
+                tab("Notas", Tab::Notes, notes),
+                tab("Transcripción", Tab::Transcript, transcript),
+                tab("IA", Tab::Ai, ai),
+            ],
+        )
     }
 
     fn jobs_badge(&self, cx: &App) -> Option<String> {
         badge(self.jobs.read(cx).state(self.session.id)?)
     }
 
-    fn ai_badge(&self, cx: &App) -> Option<String> {
+    fn ai_badge(&self, cx: &App) -> Option<(String, Tone)> {
         match self.jobs.read(cx).analysis(self.session.id)? {
-            JobState::Paused { .. } => Some("en pausa".into()),
-            JobState::Waiting(_) => Some("te espera".into()),
-            other => badge(other),
+            JobState::Paused { .. } => Some(("en pausa".into(), Tone::Neutral)),
+            JobState::Waiting(_) => Some(("te espera".into(), Tone::Warning)),
+            JobState::Failed(_) => Some(("error".into(), Tone::Danger)),
+            other => badge(other).map(|b| (b, Tone::Accent)),
         }
     }
 
     fn render_side(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let brief = self.render_brief(cx);
         let tabs = self.render_tabs(cx);
         let content = match self.tab {
             Tab::Notes => self.render_notes(cx).into_any_element(),
@@ -974,20 +1036,20 @@ impl SessionView {
                 .min_h_0()
                 .child(self.transcript.clone())
                 .into_any_element(),
-            Tab::Ai => div()
+            Tab::Ai => v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(self.ai.clone())
+                .child(self.render_brief(cx))
+                .child(div().flex_1().min_h_0().child(self.ai.clone()))
                 .into_any_element(),
         };
-        let theme = cx.theme();
         v_flex()
-            .w(px(380.))
+            .w(px(SIDE_W))
             .h_full()
             .flex_none()
             .border_l_1()
-            .border_color(theme.border)
-            .child(brief)
+            .border_color(ui::line())
+            .bg(ui::surface())
             .child(tabs)
             .child(content)
     }
@@ -997,6 +1059,7 @@ impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .size_full()
+            .bg(ui::surface())
             .child(
                 v_flex()
                     .flex_1()
