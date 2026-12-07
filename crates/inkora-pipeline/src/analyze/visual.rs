@@ -10,7 +10,6 @@ use inkora_media::frames::{self, Thumb};
 use inkora_store::{NewFrame, Store};
 use inkora_vision::changes::{changes_from_scores, difference};
 use inkora_vision::ocr::OcrText;
-use inkora_vision::stitch::DocLine;
 use inkora_vision::{VisualChange, image_ops};
 use serde::{Deserialize, Serialize};
 
@@ -231,18 +230,13 @@ pub(crate) fn annotate(session_dir: &Path, frame_file: &str, rect: Rect) -> Resu
     Ok(file)
 }
 
-/// Copies text shown on screen in `range` word by word: a frame per second
-/// while the screen moves (scrolling) and one per still stretch, stitched
-/// where they overlap. Gaps stay marked.
-pub(crate) fn literal_lines(
-    media: &Path,
+/// Instants worth a look for text shown on screen in `range`: one per
+/// second while the screen moves (scrolling) and one in the middle of every
+/// still stretch.
+pub(crate) fn reading_instants(
     index: &VisualIndex,
     range: (MediaTime, MediaTime),
-    work: &Path,
-    lang: Option<&str>,
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(f32),
-) -> Result<Vec<DocLine>> {
+) -> Vec<MediaTime> {
     let mut instants: Vec<MediaTime> = Vec::new();
     let moving = index.movement(range);
     for (s, e) in &moving {
@@ -252,7 +246,6 @@ pub(crate) fn literal_lines(
             t += 1000;
         }
     }
-    // One frame in the middle of every still stretch between movements.
     let mut edges = vec![range.0];
     for (s, e) in &moving {
         edges.push(*s);
@@ -266,29 +259,10 @@ pub(crate) fn literal_lines(
             instants.push(MediaTime::from_millis((a.as_millis() + b.as_millis()) / 2));
         }
     }
+    instants.retain(|t| *t >= range.0 && *t <= range.1);
     instants.sort();
     instants.dedup();
-    std::fs::create_dir_all(work)?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut last_hash: Option<u64> = None;
-    for (i, t) in instants.iter().enumerate() {
-        let path = work.join(format!("lit-{}.jpg", t.as_millis()));
-        if !path.is_file() {
-            frames::extract_jpeg(media, *t, &path, FRAME_WIDTH)?;
-        }
-        // Identical consecutive frames add nothing.
-        let hash = image_ops::dhash(&path)?;
-        if last_hash.is_none_or(|h| image_ops::hamming(h, hash) > 0) {
-            paths.push(path);
-        }
-        last_hash = Some(hash);
-        progress(0.3 * (i + 1) as f32 / instants.len() as f32);
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            anyhow::bail!("cancelado");
-        }
-    }
-    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    inkora_vision::stitch::read_scrolled(&refs, lang, cancel, |p| progress(0.3 + 0.7 * p))
+    instants
 }
 
 #[cfg(test)]

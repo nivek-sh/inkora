@@ -9,10 +9,12 @@
 //!    after, OCR, and a vision model naming the control used; the control is
 //!    highlighted on a copy of the screenshot.
 //! 5. Summary, 6. guide, 7. outputs the instructions ask for (custom, or
-//!    literal: text copied from the screen word by word, no AI).
+//!    literal: a document shown on screen copied word by word, see
+//!    [`literal`]).
 
 mod ai;
 mod answers;
+mod literal;
 mod material;
 mod visual;
 
@@ -29,7 +31,6 @@ use inkora_core::{
     TranscriptSegment, VisualFinding,
 };
 use inkora_store::Store;
-use inkora_vision::stitch::{GAP, to_paragraphs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -70,6 +71,29 @@ pub enum AnalyzeStep {
     Output {
         title: String,
     },
+    /// A document copied from the screen.
+    Copy {
+        title: String,
+        phase: CopyPhase,
+    },
+}
+
+/// Where the copy of a document shown on screen is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyPhase {
+    /// Taking frames and reading them with the OCR.
+    Frames { done: usize, total: usize },
+    /// Finding the document on screen.
+    Locate,
+    /// Setting aside the captures that show something else, group `done`
+    /// of `total`.
+    Screen { done: usize, total: usize },
+    /// Copying it, batch `done` of `total`.
+    Read { done: usize, total: usize },
+    /// Cleaning the copy, part `done` of `total`.
+    Review { done: usize, total: usize },
+    /// Checking doubts again on the captures.
+    Verify { done: usize, total: usize },
 }
 
 /// Why the analysis stops before the end without failing.
@@ -103,6 +127,19 @@ pub fn load_ai_settings(store: &Store) -> AiSettings {
 
 pub fn save_ai_settings(store: &Store, settings: &AiSettings) -> Result<()> {
     Ok(store.set_setting_json(inkora_ai::settings::SETTINGS_KEY, settings)?)
+}
+
+/// The resume state without output `index` of the plan, so the next run
+/// makes it again.
+pub(crate) fn forget_output(state: Option<&str>, index: usize) -> String {
+    let mut state: ResumeState = state
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let prefix = format!("output:{index}");
+    state
+        .done
+        .retain(|k| k != &prefix && !k.starts_with(&format!("{prefix}:")));
+    serde_json::to_string(&state).unwrap_or_default()
 }
 
 /// Saved in the job row: the steps already finished.
@@ -341,23 +378,44 @@ impl Run<'_> {
         if let Some(plan) = &plan {
             let count = plan.outputs.len();
             for (i, out) in plan.outputs.iter().enumerate() {
-                let key = format!("output:{i}");
+                // A copied document also depends on who reads and reviews it
+                // and on its own prompts: changing them redoes only it.
+                let literal = (out.kind == OutputKind::Literal).then(|| {
+                    literal::literal_key(
+                        out,
+                        &self.ai.literal_fingerprint(),
+                        self.settings.ocr_language.as_deref(),
+                    )
+                });
+                let key = match &literal {
+                    Some(k) => format!("output:{i}:{k}"),
+                    None => format!("output:{i}"),
+                };
                 if self.is_done(&key) {
                     continue;
                 }
                 let fraction = 0.9 + 0.1 * i as f32 / count as f32;
+                let span = 0.1 / count as f32;
                 self.progress(
                     AnalyzeStep::Output {
                         title: out.title.clone(),
                     },
                     fraction,
                 );
-                let doc = match out.kind {
-                    OutputKind::Literal => self.make_literal(out, &index, fraction)?,
-                    _ => self.make_custom(out, &map, &focus)?,
+                let (doc, task) = match &literal {
+                    Some(k) => (
+                        self.make_literal_document(i, out, k, &index, fraction, span)?,
+                        AiTask::ReadScreen,
+                    ),
+                    None => (self.make_custom(out, &map, &focus)?, AiTask::Custom),
                 };
-                self.save(out.kind, &out.title, &doc, brief_id, AiTask::Custom)?;
-                self.mark_done(&key, 0.9 + 0.1 * (i + 1) as f32 / count as f32)?;
+                self.save(out.kind, &out.title, &doc, brief_id, task)?;
+                // A redone output replaces the mark of the previous one.
+                let prefix = format!("output:{i}");
+                self.state
+                    .done
+                    .retain(|k| k != &prefix && !k.starts_with(&format!("{prefix}:")));
+                self.mark_done(&key, fraction + span)?;
             }
         }
         Ok(())
@@ -879,62 +937,6 @@ impl Run<'_> {
         Ok(Document {
             title: out.title.clone(),
             blocks: blocks_from_answer(a.blocks, map, self.duration(), |id| self.frame_file(id)),
-        })
-    }
-
-    fn make_literal(
-        &self,
-        out: &PlannedOutput,
-        index: &visual::VisualIndex,
-        fraction: f32,
-    ) -> Result<Document> {
-        let range = (
-            out.start.unwrap_or(MediaTime::ZERO),
-            out.end
-                .or(self.duration())
-                .unwrap_or(MediaTime::from_millis(
-                    index.motion.len() as u64 * visual::SAMPLE_MS,
-                )),
-        );
-        let work = self.session_dir.join("work").join("literal");
-        let lang = self
-            .settings
-            .ocr_language
-            .clone()
-            .or_else(|| Some("es".into()));
-        let lines = visual::literal_lines(
-            &self.session.media.path,
-            index,
-            range,
-            &work,
-            lang.as_deref(),
-            self.cancel,
-            |p| {
-                self.progress(
-                    AnalyzeStep::Output {
-                        title: out.title.clone(),
-                    },
-                    fraction + 0.05 * p,
-                )
-            },
-        )?;
-        let text = to_paragraphs(&lines);
-        let mut blocks = Vec::new();
-        for (i, para) in text.split("\n\n").enumerate() {
-            let t = (i == 0).then_some(range.0);
-            if para == GAP {
-                blocks.push(Block::Gap { t });
-            } else if !para.trim().is_empty() {
-                blocks.push(Block::Paragraph {
-                    text: para.to_string(),
-                    t,
-                });
-            }
-        }
-        let _ = std::fs::remove_dir_all(&work);
-        Ok(Document {
-            title: out.title.clone(),
-            blocks,
         })
     }
 }

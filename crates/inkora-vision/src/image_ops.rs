@@ -158,6 +158,53 @@ pub fn draw_highlight(src: &Path, rect: [f32; 4], out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Saves the part of `src` inside `rect` (fractions of the image: x, y,
+/// width, height) as a JPEG. The rectangle is clamped to the image.
+pub fn crop(src: &Path, rect: [f32; 4], out: &Path) -> Result<()> {
+    let img = ImageReader::open(src)
+        .with_context(|| format!("abriendo {}", src.display()))?
+        .with_guessed_format()?
+        .decode()
+        .with_context(|| format!("decodificando {}", src.display()))?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    let x0 = ((rect[0].clamp(0.0, 1.0) * w as f32) as u32).min(w.saturating_sub(1));
+    let y0 = ((rect[1].clamp(0.0, 1.0) * h as f32) as u32).min(h.saturating_sub(1));
+    let x1 = (((rect[0] + rect[2]).clamp(0.0, 1.0) * w as f32) as u32).clamp(x0 + 1, w);
+    let y1 = (((rect[1] + rect[3]).clamp(0.0, 1.0) * h as f32) as u32).clamp(y0 + 1, h);
+    let part = image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image();
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92)
+        .encode_image(&part)
+        .with_context(|| format!("guardando {}", out.display()))?;
+    Ok(())
+}
+
+/// Saves `src` scaled down to at most `max_width` pixels wide as a JPEG.
+pub fn thumbnail(src: &Path, max_width: u32, out: &Path) -> Result<()> {
+    let img = ImageReader::open(src)
+        .with_context(|| format!("abriendo {}", src.display()))?
+        .with_guessed_format()?
+        .decode()
+        .with_context(|| format!("decodificando {}", src.display()))?;
+    let img = if img.width() > max_width {
+        img.resize(max_width, u32::MAX, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(file, 85)
+        .encode_image(&img.to_rgb8())
+        .with_context(|| format!("guardando {}", out.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

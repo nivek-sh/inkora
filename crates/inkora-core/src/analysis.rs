@@ -202,6 +202,11 @@ pub enum Block {
     Gap {
         t: Option<MediaTime>,
     },
+    /// A table copied from the screen; the first row is the header.
+    Table {
+        rows: Vec<Vec<String>>,
+        t: Option<MediaTime>,
+    },
 }
 
 /// An output shaped by the session instructions.

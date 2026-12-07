@@ -383,6 +383,13 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
   - Si la transcripción falta, se encola antes.
   - Un límite de cupo pausa la etapa hasta la hora de reinicio. Si falta el proveedor o la sesión, queda esperando al usuario.
   - Pasos, reanudables: cambios en pantalla (fracción de píxeles sobre miniaturas de 128×72), plan de las instrucciones con confirmación, capítulos y momentos, una captura antes y otra después de cada momento con OCR de Windows y el elemento marcado en rojo, resumen, guía y salidas personalizadas o literales.
+  - Las salidas literales (un documento mostrado en pantalla) se copian en cuatro etapas, guardadas tras cada paso:
+    1. *Capturas:* OCR de un fotograma por segundo mientras la pantalla cambia. Una llamada con imágenes ubica el documento en pantalla, sin navegador, reglas ni videollamada. De los fotogramas con líneas nuevas allí, se apartan los que muestran otra ventana u otro documento (por grupos de 12, en miniatura). El resto se recorta al documento.
+    2. *Lectura:* un modelo con visión copia los recortes en tandas de 4 y añade solo lo que falta, en Markdown (títulos, listas, tablas y figuras recortadas como imágenes). El OCR va como pista de cifras y códigos.
+    3. *Revisión:* quita repeticiones y restos de la interfaz, corrige errores evidentes de lectura y apunta las dudas.
+    4. *Dudas:* cada duda se mira otra vez en las capturas de donde salió; lo que no se lee queda con `[?]`.
+
+    Las tareas *Leer documentos de la pantalla* y *Revisar documentos copiados* tienen su propio modelo en *Qué modelo hace qué*. *Rehacer este* en el selector de salidas repite solo ese resultado.
   - Las plantillas están en `crates/inkora-pipeline/prompts/`.
 - **Exportación (`inkora-export`):** Markdown con carpeta de capturas, HTML autocontenido (tema claro y oscuro) y DOCX, con enlaces `inkora://sesion/<id>?t=<ms>` a cada instante.
 - **App:**
@@ -402,6 +409,11 @@ Criterios de salida:
 
    También pasa repartiendo las tareas: Codex para capítulos y momentos, Claude Code con haiku para las capturas y con sonnet para resumen y guía (`INKORA_TEST_TASKS`); el registro de llamadas confirma a quién fue cada una. En la app, la guía se ve con la captura marcada y el tiempo salta en el video.
 2. Comprobado con un documento sintético de 3 páginas desplazado con scroll (`scripts/fixtures/documento-desplazado.mjs`): 99,96 % de caracteres correctos, 29 de 29 párrafos y huecos marcados cuando el paso es demasiado grande.
+
+   Esa medida era del cosido por OCR, que en una reunión real sacaba un texto ilegible: mezclaba los participantes de la videollamada, otras ventanas y líneas sueltas, y solo funcionaba bajando. Por eso la salida literal pasó a las cuatro etapas con visión. Probada con una reunión real de 40 minutos en la que se mostraron un Word largo, una web, el correo y presentaciones:
+   - 238 fotogramas con texto nuevo, de los que 122 eran del Word: en blanco y, al principio, una copia rellenada.
+   - Los artículos 7 a 46 salen en orden, con 48 títulos, las respuestas y las 10 figuras de la copia rellenada, una tabla y huecos marcados donde no se mostró.
+   - 61 llamadas a Claude Code (Opus 5.5), en unos 15 minutos.
 3. Cumplido para los cuatro agentes, sin API key. La parte del modelo local se aplaza (ver «Pendiente»).
 
 Pendiente (no bloquea la fase 4):

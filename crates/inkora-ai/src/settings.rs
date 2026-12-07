@@ -24,17 +24,33 @@ pub enum AiTask {
     Guide,
     /// Outputs asked for in the instructions.
     Custom,
+    /// Reading a document shown on screen, from its screenshots.
+    ReadScreen,
+    /// Checking and cleaning a document copied from the screen.
+    Review,
 }
 
 impl AiTask {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Plan,
         Self::Map,
         Self::Vision,
         Self::Summary,
         Self::Guide,
         Self::Custom,
+        Self::ReadScreen,
+        Self::Review,
     ];
+
+    /// Only used for documents copied from the screen.
+    pub fn is_literal(self) -> bool {
+        matches!(self, Self::ReadScreen | Self::Review)
+    }
+
+    /// Sends screenshots to the model.
+    pub fn sees_images(self) -> bool {
+        matches!(self, Self::Vision | Self::ReadScreen)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -44,6 +60,8 @@ impl AiTask {
             Self::Summary => "Resumen",
             Self::Guide => "Guía paso a paso",
             Self::Custom => "Salidas personalizadas",
+            Self::ReadScreen => "Leer documentos de la pantalla",
+            Self::Review => "Revisar documentos copiados",
         }
     }
 
@@ -62,6 +80,17 @@ impl AiTask {
             Self::Summary => "Una llamada. Redacta el resumen de la sesión.",
             Self::Guide => "Una llamada. Redacta los pasos con sus capturas.",
             Self::Custom => "Una llamada por salida pedida en las instrucciones.",
+            Self::ReadScreen => {
+                "Solo cuando las instrucciones piden copiar un documento que se ve en pantalla. \
+                 Ubica el documento y lo transcribe en tandas de capturas (unas 10 a 20 \
+                 llamadas en una hora de video): necesita un modelo que vea imágenes y lea bien \
+                 letra pequeña."
+            }
+            Self::Review => {
+                "Lee el documento copiado entero: quita repeticiones y restos de la pantalla, \
+                 corrige errores de lectura evidentes y señala las dudas, que se vuelven a \
+                 mirar en las capturas. Una o dos llamadas: conviene un modelo potente."
+            }
         }
     }
 }

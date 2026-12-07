@@ -26,7 +26,7 @@ use inkora_core::{BriefPlan, JobStage, JobStatus, SessionId, Timestamp, Transcri
 use inkora_store::Store;
 use serde::{Deserialize, Serialize};
 
-pub use analyze::{AnalyzeStep, PROMPTS_VERSION, load_ai_settings, save_ai_settings};
+pub use analyze::{AnalyzeStep, CopyPhase, PROMPTS_VERSION, load_ai_settings, save_ai_settings};
 
 /// What the worker is doing for a session.
 #[derive(Debug, Clone, PartialEq)]
@@ -279,6 +279,29 @@ impl Pipeline {
             && !self.is_active(session, JobStage::Transcribe)
         {
             self.transcribe(session, &options)?;
+        }
+        self.enqueue(session, JobStage::Analyze);
+        Ok(())
+    }
+
+    /// Makes again one output the instructions asked for (number `index`
+    /// of the plan), keeping everything else the analysis already did.
+    pub fn redo_output(&self, session: SessionId, index: usize) -> Result<()> {
+        if self.is_active(session, JobStage::Analyze) {
+            return Ok(());
+        }
+        {
+            let store = self.shared.store();
+            if let Some(job) = store.job(session, JobStage::Analyze)? {
+                let state = analyze::forget_output(job.state.as_deref(), index);
+                store.update_job_progress(
+                    session,
+                    JobStage::Analyze,
+                    job.progress.min(0.9),
+                    Some(&state),
+                )?;
+            }
+            store.queue_job(session, JobStage::Analyze, &AnalyzeOptions::default())?;
         }
         self.enqueue(session, JobStage::Analyze);
         Ok(())

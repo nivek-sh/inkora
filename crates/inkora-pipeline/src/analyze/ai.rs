@@ -69,10 +69,22 @@ impl Ai {
         self.providers[self.tasks[i]].as_ref()
     }
 
-    /// Identifies who does each task, for the input hash.
+    /// Identifies who does each task, for the input hash. The tasks of
+    /// documents copied from the screen are left out: changing them only
+    /// redoes those documents (see [`Self::literal_fingerprint`]).
     pub fn fingerprint(&self) -> String {
+        self.fingerprint_of(|t| !t.is_literal())
+    }
+
+    /// Who reads and reviews documents copied from the screen.
+    pub fn literal_fingerprint(&self) -> String {
+        self.fingerprint_of(AiTask::is_literal)
+    }
+
+    fn fingerprint_of(&self, keep: impl Fn(AiTask) -> bool) -> String {
         AiTask::ALL
             .iter()
+            .filter(|t| keep(**t))
             .map(|t| {
                 let c = self.for_task(*t).config();
                 format!(

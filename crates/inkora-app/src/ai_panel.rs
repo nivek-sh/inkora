@@ -735,6 +735,26 @@ impl AiPanel {
                     cx.listener(move |this, _, window, cx| this.export(format, window, cx)),
                 )
             };
+        // Outputs the instructions asked for can be made again on their own.
+        let redo = self.selected_plan_index().map(|index| {
+            let busy = self
+                .jobs
+                .read(cx)
+                .analysis(self.session)
+                .is_some_and(JobState::is_active);
+            Button::new("redo-output")
+                .xsmall()
+                .ghost()
+                .icon(IconName::RefreshCw)
+                .label("Rehacer este")
+                .tooltip("Vuelve a preparar solo este resultado; el resto del análisis se conserva")
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let session = this.session;
+                    this.jobs
+                        .update(cx, |jobs, cx| jobs.redo_output(session, index, cx));
+                }))
+        });
         v_flex()
             .gap_2()
             .px_4()
@@ -751,8 +771,24 @@ impl AiPanel {
                     .child(ui::help("Exportar como"))
                     .child(export("export-docx", "Word", Format::Docx))
                     .child(export("export-html", "HTML", Format::Html))
-                    .child(export("export-md", "Markdown", Format::Markdown)),
+                    .child(export("export-md", "Markdown", Format::Markdown))
+                    .child(div().flex_1())
+                    .children(redo),
             )
+    }
+
+    /// Position in the plan of the selected output, if the instructions
+    /// asked for it.
+    fn selected_plan_index(&self) -> Option<usize> {
+        let (kind, title) = self.selected.as_ref()?;
+        if !matches!(kind, OutputKind::Custom | OutputKind::Literal) {
+            return None;
+        }
+        self.plan
+            .as_ref()?
+            .outputs
+            .iter()
+            .position(|o| o.kind == *kind && &o.title == title)
     }
 
     fn render_document(&self, doc: &Document, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -889,6 +925,50 @@ impl AiPanel {
                     )
                     .children(t.map(|t| self.chip(next_chip(), t, cx)))
                     .into_any_element(),
+                Block::Table { rows, t } => {
+                    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .rounded_md()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(ui::line())
+                                .children(rows.iter().enumerate().map(|(i, row)| {
+                                    h_flex()
+                                        .w_full()
+                                        .items_start()
+                                        .when(i > 0, |r| r.border_t_1().border_color(ui::line()))
+                                        .when(i == 0, |r| r.bg(ui::sunken()))
+                                        .children((0..width).map(|c| {
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px_1p5()
+                                                .py_1()
+                                                .text_xs()
+                                                .when(c > 0, |d| {
+                                                    d.border_l_1().border_color(ui::line())
+                                                })
+                                                .when(i == 0, |d| {
+                                                    d.font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .child(rich(
+                                                    row.get(c).map_or("", String::as_str),
+                                                    code_bg,
+                                                ))
+                                        }))
+                                })),
+                        )
+                        .children(t.map(|t| {
+                            h_flex()
+                                .child(div().flex_1())
+                                .child(self.chip(next_chip(), t, cx))
+                        }))
+                        .into_any_element()
+                }
             };
             out.push(el);
         }

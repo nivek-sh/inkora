@@ -280,6 +280,22 @@ pub fn markdown(
             Block::Gap { t } => {
                 let _ = writeln!(md, "*{GAP_TEXT}*{}\n", time(*t));
             }
+            Block::Table { rows, t } => {
+                let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+                for (i, row) in rows.iter().enumerate() {
+                    let cells: Vec<String> = (0..width)
+                        .map(|c| row.get(c).map_or(String::new(), |x| x.replace('|', "\\|")))
+                        .collect();
+                    let _ = writeln!(md, "| {} |", cells.join(" | "));
+                    if i == 0 {
+                        let _ = writeln!(md, "|{}", " --- |".repeat(width));
+                    }
+                }
+                if t.is_some() {
+                    let _ = writeln!(md, "{}", time(*t).trim_start());
+                }
+                md.push('\n');
+            }
         }
     }
     (md, images)
@@ -324,6 +340,9 @@ figure img { width: 100%; height: auto; border: 1px solid var(--line); border-ra
 figcaption { color: var(--muted); font-size: .9em; margin-top: 6px; }
 code { font-family: Consolas, ui-monospace, monospace; font-size: .92em; background: color-mix(in srgb, var(--fg) 8%, transparent); padding: .1em .35em; border-radius: 4px; }
 .gap { color: var(--muted); font-style: italic; }
+table { border-collapse: collapse; width: 100%; margin: 16px 0; font-size: .95em; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+th { background: color-mix(in srgb, var(--fg) 6%, transparent); }
 footer { color: var(--muted); font-size: .85em; margin-top: 48px; border-top: 1px solid var(--line); padding-top: 12px; }
 "#;
 
@@ -380,6 +399,21 @@ pub fn html(doc: &Document, ctx: &ExportContext) -> String {
             }
             Block::Gap { t } => {
                 let _ = writeln!(body, r#"<p class="gap">{GAP_TEXT}{}</p>"#, time(*t));
+            }
+            Block::Table { rows, t } => {
+                let _ = writeln!(body, "<table>");
+                for (i, row) in rows.iter().enumerate() {
+                    let cell = if i == 0 { "th" } else { "td" };
+                    let cells: String = row
+                        .iter()
+                        .map(|c| format!("<{cell}>{}</{cell}>", html_inline(c)))
+                        .collect();
+                    let _ = writeln!(body, "<tr>{cells}</tr>");
+                }
+                let _ = writeln!(body, "</table>");
+                if t.is_some() {
+                    let _ = writeln!(body, "<p>{}</p>", time(*t));
+                }
             }
         }
     }
@@ -526,6 +560,34 @@ pub fn docx(doc: &Document, ctx: &ExportContext) -> Result<Vec<u8>> {
                 let p = Paragraph::new()
                     .add_run(Run::new().add_text(GAP_TEXT).italic().color("6E6E73"));
                 d = d.add_paragraph(docx_time(p, *t, ctx));
+            }
+            Block::Table { rows, t } => {
+                use docx_rs::{Table, TableCell, TableRow};
+                let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+                if width > 0 {
+                    let table_rows: Vec<TableRow> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, row)| {
+                            TableRow::new(
+                                (0..width)
+                                    .map(|c| {
+                                        let text = row.get(c).map_or("", String::as_str);
+                                        let mut p = Paragraph::new();
+                                        for r in docx_runs(text) {
+                                            p = p.add_run(if i == 0 { r.bold() } else { r });
+                                        }
+                                        TableCell::new().add_paragraph(p)
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    d = d.add_table(Table::new(table_rows));
+                }
+                if t.is_some() {
+                    d = d.add_paragraph(docx_time(Paragraph::new(), *t, ctx));
+                }
             }
         }
     }

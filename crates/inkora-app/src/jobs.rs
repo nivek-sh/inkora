@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use inkora_core::{BriefPlan, JobStage, JobStatus, SessionId, Timestamp, TranscribeOptions};
-use inkora_pipeline::{AnalyzeStep, Event, ModelStatus, Pipeline, Step};
+use inkora_pipeline::{AnalyzeStep, CopyPhase, Event, ModelStatus, Pipeline, Step};
 use inkora_store::Store;
 
 /// How often pipeline events are picked up.
@@ -299,6 +299,24 @@ impl Jobs {
         cx.notify();
     }
 
+    /// Makes one output of the instructions again (number `index` of the
+    /// plan), keeping the rest of the analysis.
+    pub fn redo_output(&mut self, session: SessionId, index: usize, cx: &mut Context<Self>) {
+        let Some(pipeline) = &self.pipeline else {
+            return;
+        };
+        let key = (session, JobStage::Analyze);
+        match pipeline.redo_output(session, index) {
+            Ok(()) => {
+                self.states.insert(key, JobState::Queued);
+            }
+            Err(e) => {
+                self.states.insert(key, JobState::Failed(format!("{e:#}")));
+            }
+        }
+        cx.notify();
+    }
+
     /// Confirms how the instructions were understood; a waiting analysis
     /// goes on.
     pub fn confirm_plan(
@@ -391,6 +409,23 @@ pub fn describe_step(step: &Step) -> String {
             AnalyzeStep::Summary => "Escribiendo el resumen…".into(),
             AnalyzeStep::Guide => "Escribiendo la guía…".into(),
             AnalyzeStep::Output { title } => format!("Preparando «{title}»…"),
+            AnalyzeStep::Copy { title, phase } => match phase {
+                CopyPhase::Frames { done, total } => {
+                    format!("«{title}» · leyendo la pantalla, {} de {total}", done + 1)
+                }
+                CopyPhase::Locate => format!("«{title}» · buscando el documento en la pantalla…"),
+                CopyPhase::Screen { done, total } => format!(
+                    "«{title}» · apartando lo que no es el documento, {} de {total}",
+                    done + 1
+                ),
+                CopyPhase::Read { done, total } => {
+                    format!("«{title}» · copiando, tanda {} de {total}", done + 1)
+                }
+                CopyPhase::Review { .. } => format!("«{title}» · revisando la copia…"),
+                CopyPhase::Verify { done, total } => {
+                    format!("«{title}» · comprobando dudas, {} de {total}", done + 1)
+                }
+            },
         },
     }
 }

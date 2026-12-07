@@ -412,7 +412,7 @@ impl SettingsView {
             )
             .children(effort_field);
 
-        if task == AiTask::Vision
+        if task.sees_images()
             && provider.kind == ProviderKind::OpenAiCompatible
             && provider.vision != Some(true)
         {
