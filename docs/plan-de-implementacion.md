@@ -35,7 +35,7 @@ Inkora es una aplicación de escritorio que convierte una grabación de pantalla
 | Persistencia | **SQLite** (`rusqlite` + migraciones) + FTS5 | Una base global y una carpeta por sesión. |
 | Async / jobs | `tokio` | Pipeline en segundo plano con progreso hacia la UI. |
 | IA (HTTP) | `reqwest` + `serde` + `schemars` | Salidas estructuradas con JSON Schema, validación y reintento. |
-| IA (agentes) | `agent-client-protocol` (ACP) | Para Claude Code, Codex o Gemini CLI mediante sus adaptadores ACP. CLI headless como respaldo. |
+| IA (agentes) | `agent-client-protocol` (ACP) | Desde la fase 3. Claude Code, Codex o Gemini CLI con la suscripción del usuario, mediante sus adaptadores ACP. CLI headless como respaldo (fase 5). |
 | Secretos | `keyring` | API keys en el Administrador de credenciales de Windows, nunca en SQLite. |
 | Logs | `tracing` + archivo rotativo | |
 | Empaquetado | `cargo-packager` o WiX (MSI) | Incluye DLLs y plugins de OBS, FFmpeg y runtime. |
@@ -178,7 +178,7 @@ pub trait Provider: Send + Sync {
 | **OpenAI-compatible** | OpenAI, OpenRouter, Ollama, LM Studio, llama.cpp server, vLLM | Primero: un solo adaptador da local y nube. |
 | **Anthropic** | API de Claude | Segundo. |
 | **Gemini** | API de Gemini | Tercero. |
-| **ACP** | Claude Code, Codex, Gemini CLI con la suscripción del usuario | Fase 5. Inkora lanza el agente como subproceso y habla ACP por stdio. Las imágenes se envían como contenido de imagen si el agente lo soporta; si no, como archivos en un directorio de trabajo temporal. |
+| **ACP** | Claude Code, Codex, Gemini CLI y cualquier agente ACP, con la suscripción del usuario | Fase 3, junto al OpenAI-compatible. Inkora lanza el agente como subproceso y habla ACP por stdio (ver abajo). |
 | **CLI headless** | Respaldo para agentes sin ACP | Modo no interactivo con salida JSON. |
 
 Decisiones de esta capa:
@@ -189,6 +189,27 @@ Decisiones de esta capa:
 - **Instrucciones de sesión**: entran en todos los prompts de análisis y síntesis como un bloque delimitado de *instrucciones del usuario*, separado de las instrucciones del sistema, que siguen mandando sobre el formato JSON, las citas por `t_ms` y la regla de no inventar. Cambiarlas invalida solo las etapas que las usan (por su `input_hash`), no la transcripción ni el OCR ya hechos, salvo que cambie el vocabulario para Whisper.
 - **Asignación por tarea**: el usuario puede elegir un proveedor para transcripción + texto y otro para visión (por ejemplo, Qwen local para el resumen y un modelo en la nube solo para los fotogramas).
 - **Privacidad**: antes de enviar fotogramas a un proveedor en la nube, confirmación por sesión. Registro visible de qué se envió y a quién. Modo "solo local" que bloquea proveedores remotos.
+
+### Agentes por ACP: usar la suscripción en vez de pagar por tokens
+
+Objetivo: quien ya paga Claude Pro/Max, ChatGPT Plus/Pro o tiene cuenta de Google puede generar resumen, guía y salidas personalizadas sin API key ni coste por token. ACP ([Agent Client Protocol](https://agentclientprotocol.com)) es JSON-RPC por stdio; Inkora actúa como *cliente* (como lo hace un editor) y el agente como servidor.
+
+- **Agentes previstos**:
+  - Claude Code vía el adaptador `@agentclientprotocol/claude-agent-acp`, que usa la sesión de `claude` ya iniciada;
+  - Codex vía `codex-acp`, que usa la sesión de `codex login`;
+  - Gemini CLI, que habla ACP de forma nativa (`gemini --acp`);
+  - cualquier otro agente ACP con un comando personalizado (programa, argumentos, variables de entorno). Los nombres de paquetes cambian a menudo, así que los tres primeros son solo valores predefinidos editables.
+- **Credenciales**: Inkora nunca ve ni guarda los tokens de la suscripción. El usuario inicia sesión en el CLI oficial; si el agente responde que falta autenticación, Inkora muestra el comando para hacerlo (o lanza el método `authenticate` que el agente anuncie).
+- **Detección**: Ajustes busca `claude`, `codex`, `gemini` y `node`/`npx` en el `PATH`, muestra qué hay instalado y ofrece *Probar conexión* (`initialize` + un prompt mínimo).
+- **El agente solo responde, no actúa**:
+  - cada etapa abre una sesión ACP nueva con `cwd` en un directorio de trabajo temporal de la sesión de Inkora (`work/ai/<etapa>/`), que solo contiene lo que esa etapa envía;
+  - Inkora no anuncia capacidades de terminal ni de escritura de archivos, y responde `reject` a toda petición de permiso (`session/request_permission`);
+  - el resultado es el texto de la respuesta (`agent_message_chunk`), nunca archivos que el agente escriba.
+- **Imágenes**: si el agente anuncia `promptCapabilities.image`, los fotogramas van como bloques de imagen. Si no, se copian al directorio de trabajo y se citan como `resource_link`.
+- **Salidas estructuradas**: los agentes no aceptan JSON Schema nativo, así que se usa el camino de respaldo de la capa (schema en el prompt, validar, un reintento con el error).
+- **Capacidades del adaptador**: `vision` según lo anunciado, `streaming` sí (las actualizaciones de sesión llegan como chunks), `local` no, `json_schema` no. Si el agente expone modelos o modos, se pueden elegir en Ajustes.
+- **Límites de uso**: la suscripción tiene cupos. Un error de límite o cupo deja la etapa en pausa (no fallida) con el mensaje del agente y se reintenta más tarde o a mano; como las etapas son reanudables, no se pierde lo hecho. Un solo prompt a la vez por agente.
+- **Privacidad**: un agente ACP cuenta como proveedor en la nube a efectos de confirmación, registro de envíos y modo solo local.
 
 ## 7. Grabación con libobs
 
@@ -291,6 +312,8 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 ### Fase 3 — Entender lo mostrado
 
 - `inkora-ai` con adaptador OpenAI-compatible (Ollama o LM Studio y un proveedor en la nube) y luego Anthropic.
+- **Adaptador ACP** para usar Claude Code, Codex o Gemini CLI con la suscripción del usuario, sin API key ni pago por tokens (detalle en la sección 6). Incluye en Ajustes la detección de agentes instalados, el comando personalizado y *Probar conexión*.
+- Las etapas de IA corren en la misma cola en segundo plano que la transcripción: se pueden dejar corriendo con la app minimizada, y un límite de cupo de la suscripción las pausa en vez de hacerlas fallar.
 - Capítulos, detección de momentos, selección de fotogramas, OCR, análisis visual.
 - Resumen y guía paso a paso con capturas y enlaces a `t_ms`.
 - Instrucciones de sesión: interpretación a plan, confirmación en la UI, salida personalizada y modo literal.
@@ -300,6 +323,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 1. El locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
 2. Un video recorre con scroll un documento Word de 3 páginas con títulos, viñetas y una tabla. Con las instrucciones del ejemplo de la sección 1, Inkora reconstruye el documento con al menos un 98 % de caracteres correctos, la misma estructura, sin párrafos inventados y con los huecos marcados.
+3. Sin ninguna API key configurada, el caso 1 sale igual con Claude Code (suscripción) por ACP, y también con un modelo local por el adaptador OpenAI-compatible.
 
 ### Fase 4 — Grabar dentro de Inkora
 
@@ -315,7 +339,8 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 - Chat sobre la sesión con citas clicables.
 - Demo guiada con hotspots y exportación a HTML autocontenido.
-- Adaptadores ACP y CLI. Adaptador Gemini.
+- Chat también por ACP, reutilizando una sesión del agente por conversación.
+- Adaptador CLI headless (respaldo para agentes sin ACP). Adaptador Gemini por API.
 - Asignación de proveedor por tarea, modo solo local y registro de envíos.
 - Plantillas de instrucciones: guardar, editar y elegir al grabar o importar. Varias salidas personalizadas por sesión.
 
@@ -347,6 +372,9 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 | Whisper lento en gama media | Modelo por defecto según la medición S3, GPU opcional, transcripción en segundo plano y por pista de micrófono. |
 | Modelos visuales locales imprecisos | OCR como apoyo, confianza visible por paso, posibilidad de usar un proveedor en la nube solo para visión. |
 | Agentes ACP con soporte desigual de imágenes | Detección de capacidades y respaldo con archivos en un directorio de trabajo. |
+| Agentes ACP que cambian de paquete, versión o protocolo | Comandos predefinidos editables, comando personalizado, versión del crate `agent-client-protocol` fijada y *Probar conexión* en Ajustes. |
+| Cupo de la suscripción agotado a mitad de un análisis | La etapa queda en pausa con el mensaje del agente y se reanuda después; lo ya generado se conserva. |
+| Un agente intenta leer, escribir o ejecutar fuera de lo pedido | Directorio de trabajo aislado por etapa, sin capacidades de terminal ni escritura, y rechazo de todos los permisos. |
 | El modelo parafrasea, resume o inventa en modo literal | OCR como fuente de verdad, VLM solo para estructura y correcciones evidentes, verificación final contra el OCR, huecos marcados y fotograma fuente por párrafo. |
 | Texto ilegible por resolución, compresión o scroll rápido | Mejor fotograma por posición, recorte a resolución completa, aviso al usuario con los instantes problemáticos. Recomendar en la grabación una resolución y un zoom mínimos cuando las instrucciones piden texto literal. |
 | Instrucciones ambiguas o contradictorias | El plan interpretado se muestra antes de procesar; el usuario lo corrige. Las reglas del sistema (formato, citas, no inventar) prevalecen sobre las instrucciones. |
@@ -357,7 +385,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 1. **Licencia.** libobs es GPL v2 o posterior y GPUI es Apache 2.0. Ambas son compatibles bajo **GPL-3.0-or-later**, que es la recomendación si Inkora se distribuye con libobs enlazado. Si se quiere código cerrado, la grabación tendría que hacerse sin libobs (por ejemplo, Windows Graphics Capture + WASAPI + Media Foundation directamente).
 2. **Hardware mínimo** (GPU, RAM) para fijar el modelo Whisper y el modelo local por defecto.
-3. **Primer proveedor en la nube** para la fase 3.
+3. **Primer proveedor en la nube** para la fase 3. Con ACP en la fase 3, la nube puede ir por suscripción; queda decidir qué API por tokens entra primero (OpenAI por el adaptador compatible o Anthropic) y qué agente ACP es el predeterminado (propuesta: Claude Code).
 4. **Idiomas**: español como principal; confirmar si los resultados deben poder generarse en otro idioma que el del video.
 5. **Importar: copiar o referenciar** el archivo original por defecto. Fase 1: se **referencia** siempre, con tamaño y huella (SHA-256 del tamaño + primer y último MiB). Falta decidir si se ofrece copiar.
 6. **Exportar DOCX**: generarlo en Rust (por ejemplo `docx-rs`) o convertir el Markdown con Pandoc empaquetado.
