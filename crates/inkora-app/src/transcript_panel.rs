@@ -478,6 +478,7 @@ impl TranscriptPanel {
             let source = match hit.source {
                 SearchSource::Transcript => "",
                 SearchSource::Note => "Nota · ",
+                SearchSource::Screen => "Pantalla · ",
             };
             v_flex()
                 .id(("hit", i))

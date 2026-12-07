@@ -12,7 +12,7 @@ use inkora_store::SessionSummary;
 
 use crate::SharedStore;
 use crate::import::{ImportEvent, ImportForm};
-use crate::jobs::{JobState, Jobs, JobsEvent};
+use crate::jobs::{JobState, Jobs, JobsEvent, list_badge};
 use crate::session_view::{SessionEvent, SessionView};
 use crate::win::{self, Taskbar};
 
@@ -207,11 +207,20 @@ impl Workspace {
         let rows = self.sessions.iter().enumerate().map(|(i, s)| {
             let id = s.id;
             let is_active = active == Some(id);
-            let job = jobs.state(id);
-            let badge = job.and_then(JobState::badge);
-            let badge_color = match job {
+            let transcript = jobs.state(id);
+            let analysis = jobs.analysis(id);
+            let badge = list_badge(transcript, analysis);
+            // The state the badge talks about.
+            let shown = match transcript {
+                Some(s) if list_badge(Some(s), None).is_some() => Some(s),
+                _ => analysis,
+            };
+            let badge_color = match shown {
                 Some(JobState::Failed(_)) => theme.danger,
-                Some(JobState::Cancelled { .. }) => theme.muted_foreground,
+                Some(JobState::Cancelled { .. } | JobState::Paused { .. }) => {
+                    theme.muted_foreground
+                }
+                Some(JobState::Waiting(_)) => theme.warning,
                 _ => theme.primary,
             };
             let mut meta = Vec::new();

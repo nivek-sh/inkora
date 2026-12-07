@@ -9,6 +9,7 @@
 //! The store is synchronous and owned by the UI thread: the writes it does
 //! (a note, a title) take well under a millisecond with WAL enabled.
 
+mod analysis;
 mod jobs;
 mod migrations;
 mod search;
@@ -23,6 +24,7 @@ use inkora_core::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
+pub use analysis::{AiRun, NewFrame, OutputRow};
 pub use migrations::SCHEMA_VERSION;
 pub use search::{MATCH_END, MATCH_START, SearchHit, SearchSource};
 

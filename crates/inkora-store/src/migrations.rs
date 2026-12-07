@@ -139,6 +139,77 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO notes_fts(rowid, text) VALUES (new.rowid, new.text);
     END;
     "#,
+    // 3: analysis — frames with OCR, AI outputs, AI call log, settings.
+    r#"
+    ALTER TABLE jobs ADD COLUMN resume_at INTEGER;
+
+    CREATE TABLE frames (
+        id          INTEGER PRIMARY KEY,
+        session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        t_ms        INTEGER NOT NULL CHECK (t_ms >= 0),
+        -- Relative to the session folder.
+        file        TEXT NOT NULL,
+        width       INTEGER NOT NULL,
+        height      INTEGER NOT NULL,
+        hash        INTEGER NOT NULL,
+        sharpness   REAL NOT NULL,
+        ocr_text    TEXT,
+        -- OCR lines with their boxes (JSON).
+        ocr_lines   TEXT,
+        UNIQUE (session_id, t_ms)
+    );
+
+    CREATE VIRTUAL TABLE frames_fts USING fts5(
+        ocr_text, content = 'frames', content_rowid = 'id',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER frames_fts_ai AFTER INSERT ON frames BEGIN
+        INSERT INTO frames_fts(rowid, ocr_text) VALUES (new.id, new.ocr_text);
+    END;
+    CREATE TRIGGER frames_fts_ad AFTER DELETE ON frames BEGIN
+        INSERT INTO frames_fts(frames_fts, rowid, ocr_text) VALUES ('delete', old.id, old.ocr_text);
+    END;
+    CREATE TRIGGER frames_fts_au AFTER UPDATE ON frames BEGIN
+        INSERT INTO frames_fts(frames_fts, rowid, ocr_text) VALUES ('delete', old.id, old.ocr_text);
+        INSERT INTO frames_fts(rowid, ocr_text) VALUES (new.id, new.ocr_text);
+    END;
+
+    -- Every output version is kept; the newest of a kind (and title, for
+    -- custom outputs) is the current one.
+    CREATE TABLE outputs (
+        id          TEXT PRIMARY KEY,
+        session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        kind        TEXT NOT NULL,
+        title       TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        brief_id    TEXT,
+        provider    TEXT,
+        model       TEXT,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX outputs_by_session ON outputs(session_id, kind, created_at);
+
+    CREATE TABLE ai_runs (
+        id           INTEGER PRIMARY KEY,
+        session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+        step         TEXT NOT NULL,
+        provider     TEXT NOT NULL,
+        model        TEXT,
+        started_at   INTEGER NOT NULL,
+        duration_ms  INTEGER NOT NULL,
+        status       TEXT NOT NULL,
+        error        TEXT,
+        prompt_chars INTEGER NOT NULL,
+        images       INTEGER NOT NULL,
+        output_chars INTEGER NOT NULL
+    );
+    CREATE INDEX ai_runs_by_session ON ai_runs(session_id, started_at);
+
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Latest schema version this build understands.

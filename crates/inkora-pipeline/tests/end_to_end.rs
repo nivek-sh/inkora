@@ -89,7 +89,7 @@ fn transcribes_resumes_after_close_and_never_duplicates() {
     // Second run: picks the job up on its own and finishes it.
     {
         let (_pipeline, rx) = Pipeline::start(root.path().to_path_buf()).unwrap();
-        wait_for(&rx, |e| matches!(e, Event::Finished(_)));
+        wait_for(&rx, |e| matches!(e, Event::Finished { .. }));
     }
     eprintln!("finished after {:.1?}", started.elapsed());
 

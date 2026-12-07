@@ -15,6 +15,11 @@ pub fn load_gray(path: &Path) -> Result<GrayImage> {
         .to_luma8())
 }
 
+/// Width and height of an image file, without decoding it.
+pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
+    image::image_dimensions(path).with_context(|| format!("leyendo {}", path.display()))
+}
+
 /// Difference hash: 64 bits from a 9×8 grayscale version. Similar frames
 /// have hashes a few bits apart (see [`hamming`]).
 pub fn dhash(path: &Path) -> Result<u64> {
@@ -85,6 +90,74 @@ pub fn upscaled(path: &Path, factor: u32, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Area that differs between two frames of the same size, as fractions of
+/// the frame (x, y, w, h). `None` when nothing changed or nearly the whole
+/// screen did (a new window, not an option changing).
+pub fn changed_region(before: &Path, after: &Path) -> Result<Option<[f32; 4]>> {
+    const W: u32 = 480;
+    let (a, b) = (load_gray(before)?, load_gray(after)?);
+    if a.dimensions() != b.dimensions() || a.width() == 0 {
+        return Ok(None);
+    }
+    let h = (a.height() * W / a.width()).max(1);
+    let a = image::imageops::resize(&a, W, h, FilterType::Triangle);
+    let b = image::imageops::resize(&b, W, h, FilterType::Triangle);
+    let changed = |x: u32, y: u32| a.get_pixel(x, y)[0].abs_diff(b.get_pixel(x, y)[0]) > 30;
+    // Rows and columns with at least two changed pixels (ignores noise).
+    let rows: Vec<u32> = (0..h)
+        .filter(|&y| (0..W).filter(|&x| changed(x, y)).count() >= 2)
+        .collect();
+    let cols: Vec<u32> = (0..W)
+        .filter(|&x| (0..h).filter(|&y| changed(x, y)).count() >= 2)
+        .collect();
+    let (Some(&y0), Some(&y1), Some(&x0), Some(&x1)) =
+        (rows.first(), rows.last(), cols.first(), cols.last())
+    else {
+        return Ok(None);
+    };
+    let (w, hh) = (
+        (x1 - x0 + 1) as f32 / W as f32,
+        (y1 - y0 + 1) as f32 / h as f32,
+    );
+    if w * hh > 0.6 {
+        return Ok(None);
+    }
+    Ok(Some([x0 as f32 / W as f32, y0 as f32 / h as f32, w, hh]))
+}
+
+/// Copy of `src` with a rectangle drawn around `rect` (fractions of the
+/// frame), saved as JPEG.
+pub fn draw_highlight(src: &Path, rect: [f32; 4], out: &Path) -> Result<()> {
+    let mut img = ImageReader::open(src)?
+        .with_guessed_format()?
+        .decode()?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    let thick = (w / 400).max(3);
+    let pad = thick * 2;
+    let x0 = ((rect[0] * w as f32) as u32).saturating_sub(pad);
+    let y0 = ((rect[1] * h as f32) as u32).saturating_sub(pad);
+    let x1 = (((rect[0] + rect[2]) * w as f32) as u32 + pad).min(w - 1);
+    let y1 = (((rect[1] + rect[3]) * h as f32) as u32 + pad).min(h - 1);
+    let color = image::Rgb([255, 59, 48]);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let edge = x < x0 + thick || x + thick > x1 || y < y0 + thick || y + thick > y1;
+            if edge {
+                img.put_pixel(x, y, color);
+            }
+        }
+    }
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(file, 90)
+        .encode_image(&img)
+        .with_context(|| format!("guardando {}", out.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +171,43 @@ mod tests {
         });
         assert!(laplacian_variance(&checker) > laplacian_variance(&flat) + 1000.0);
         assert_eq!(hamming(dhash_gray(&flat), dhash_gray(&flat)), 0);
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    use image::{Luma, Rgb, RgbImage};
+
+    #[test]
+    fn finds_the_changed_option_and_draws_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = dir.path().join("a.png");
+        let after = dir.path().join("b.png");
+        let base = GrayImage::from_pixel(960, 540, Luma([200]));
+        base.save(&before).unwrap();
+        let mut changed = base.clone();
+        for y in 100..140 {
+            for x in 480..600 {
+                changed.put_pixel(x, y, Luma([20]));
+            }
+        }
+        changed.save(&after).unwrap();
+        let r = changed_region(&before, &after).unwrap().unwrap();
+        assert!(
+            (r[0] - 0.5).abs() < 0.01 && (r[1] - 100.0 / 540.0).abs() < 0.01,
+            "{r:?}"
+        );
+        assert!((r[2] - 120.0 / 960.0).abs() < 0.01, "{r:?}");
+        assert!(changed_region(&before, &before).unwrap().is_none());
+
+        let out = dir.path().join("marcado.jpg");
+        RgbImage::from_pixel(960, 540, Rgb([255, 255, 255]))
+            .save(&after)
+            .unwrap();
+        draw_highlight(&after, r, &out).unwrap();
+        let img = image::open(&out).unwrap().to_rgb8();
+        let px = img.get_pixel(480 - 4, 120);
+        assert!(px[0] > 200 && px[1] < 120, "{px:?}");
     }
 }

@@ -28,6 +28,7 @@ mod openai;
 mod opencode;
 mod process;
 pub mod secrets;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -39,6 +40,7 @@ use serde_json::Value;
 
 pub use json::extract_json;
 pub use mock::MockProvider;
+pub use settings::AiSettings;
 
 /// One request to a model.
 #[derive(Debug, Clone)]

@@ -313,7 +313,10 @@ fn jobs_resume_only_with_the_same_inputs() {
         language: Some("es".into()),
     };
     store.queue_job(id, JobStage::Transcribe, &opts).unwrap();
-    assert_eq!(store.pending_jobs().unwrap(), [(id, JobStage::Transcribe)]);
+    assert_eq!(
+        store.pending_jobs().unwrap(),
+        [(id, JobStage::Transcribe, None)]
+    );
 
     store.start_job(id, JobStage::Transcribe, "h1").unwrap();
     store
@@ -341,4 +344,139 @@ fn jobs_resume_only_with_the_same_inputs() {
     let jobs = store.jobs_by_session(JobStage::Transcribe).unwrap();
     assert_eq!(jobs[&id].status, JobStatus::Done);
     assert_eq!(jobs[&id].progress, 1.0);
+}
+
+#[test]
+fn paused_jobs_come_back_with_their_time() {
+    use inkora_core::{JobStage, JobStatus};
+
+    let mut store = Store::open_in_memory().unwrap();
+    store.create_session(&imported("IA"), &[], None).unwrap();
+    let id = store.list_sessions().unwrap()[0].id;
+    store
+        .queue_job(id, JobStage::Analyze, &serde_json::json!({"redo": true}))
+        .unwrap();
+    store.start_job(id, JobStage::Analyze, "h").unwrap();
+    store
+        .pause_job(id, JobStage::Analyze, Timestamp(42), "límite de uso")
+        .unwrap();
+    let job = store.job(id, JobStage::Analyze).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Paused);
+    assert_eq!(job.resume_at, Some(Timestamp(42)));
+    assert_eq!(job.error.as_deref(), Some("límite de uso"));
+    assert_eq!(
+        store.pending_jobs().unwrap(),
+        [(id, JobStage::Analyze, Some(Timestamp(42)))]
+    );
+    let opts: serde_json::Value = store.job_options(id, JobStage::Analyze).unwrap();
+    assert_eq!(opts["redo"], true);
+
+    store
+        .finish_job(id, JobStage::Analyze, JobStatus::Waiting, Some("confirma"))
+        .unwrap();
+    assert!(store.pending_jobs().unwrap().is_empty());
+}
+
+#[test]
+fn frames_outputs_and_settings() {
+    use inkora_core::{OutputKind, Summary};
+
+    let mut store = Store::open_in_memory().unwrap();
+    store.create_session(&imported("IA"), &[], None).unwrap();
+    let id = store.list_sessions().unwrap()[0].id;
+
+    let frame = NewFrame {
+        t: t(5_000),
+        file: "frames/5000.jpg".into(),
+        width: 1920,
+        height: 1080,
+        hash: u64::MAX,
+        sharpness: 12.5,
+    };
+    let f = store.add_frame(id, &frame).unwrap();
+    assert_eq!(store.add_frame(id, &frame).unwrap(), f);
+    assert_eq!(store.frame_signature(f).unwrap(), Some((u64::MAX, 12.5)));
+    store
+        .set_frame_ocr(f, "Puerto de escucha 8443", "[]")
+        .unwrap();
+    let hits = store.search(id, "escucha", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source, SearchSource::Screen);
+    assert_eq!(hits[0].t, t(5_000));
+    assert_eq!(
+        store.frames(id).unwrap()[0].ocr_text.as_deref(),
+        Some("Puerto de escucha 8443")
+    );
+
+    let summary = Summary {
+        title: "v1".into(),
+        ..Default::default()
+    };
+    store
+        .save_output(
+            id,
+            OutputKind::Summary,
+            "Resumen",
+            &summary,
+            None,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+    let v2 = Summary {
+        title: "v2".into(),
+        ..Default::default()
+    };
+    store
+        .save_output(
+            id,
+            OutputKind::Summary,
+            "Resumen",
+            &v2,
+            None,
+            Some("codex"),
+            Some("gpt"),
+        )
+        .unwrap();
+    store
+        .save_output(id, OutputKind::Custom, "Acta", &v2, None, None, None)
+        .unwrap();
+    let current = store.current_outputs(id).unwrap();
+    assert_eq!(current.len(), 2);
+    assert_eq!(current[0].kind, OutputKind::Summary);
+    assert_eq!(current[0].parse::<Summary>().unwrap().title, "v2");
+    assert_eq!(
+        store
+            .output_history(id, OutputKind::Summary, "Resumen")
+            .unwrap()
+            .len(),
+        2
+    );
+
+    store.set_setting_json("ai.text", &"claude").unwrap();
+    assert_eq!(
+        store.setting_json::<String>("ai.text").unwrap().as_deref(),
+        Some("claude")
+    );
+
+    store
+        .log_ai_run(&AiRun {
+            session: Some(id),
+            step: "summary".into(),
+            provider: "claude".into(),
+            model: None,
+            started_at: Timestamp(1),
+            duration_ms: 2000,
+            status: "ok".into(),
+            error: None,
+            prompt_chars: 100,
+            images: 0,
+            output_chars: 50,
+        })
+        .unwrap();
+    assert_eq!(store.ai_runs(Some(id), 10).unwrap()[0].session, Some(id));
+
+    // Deleting the session removes everything that hangs from it.
+    store.delete_session(id).unwrap();
+    assert!(store.ai_runs(None, 10).unwrap().is_empty());
 }

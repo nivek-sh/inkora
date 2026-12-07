@@ -5,6 +5,7 @@
 //! position in the media file. That single key keeps a session linked
 //! together when results are regenerated with another model.
 
+mod analysis;
 mod brief;
 mod job;
 mod media;
@@ -14,6 +15,10 @@ mod session;
 mod time;
 mod transcript;
 
+pub use analysis::{
+    Block, BriefPlan, Chapter, Document, Frame, Guide, GuideStep, Moment, MomentKind, OutputKind,
+    PlannedOutput, Rect, SessionMap, Summary, SummarySection, TimedText, VisualFinding,
+};
 pub use brief::{Brief, BriefId, normalize_brief_text};
 pub use job::{Job, JobStage, JobStatus, TranscribeOptions};
 pub use media::{MediaInfo, MediaTrack, TrackKind};

@@ -1,0 +1,19 @@
+[package]
+name = "inkora-export"
+description = "Inkora export: summaries, guides and documents as Markdown, self-contained HTML and DOCX."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inkora-core.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+docx-rs = "0.4.22"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

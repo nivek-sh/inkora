@@ -21,6 +21,8 @@ pub(crate) enum Outcome {
     Done,
     /// The session no longer exists.
     Skipped,
+    /// Not yet: another job must run first (it goes back to the queue).
+    Deferred,
 }
 
 /// Saved in the job row after each chunk.
@@ -91,6 +93,7 @@ impl TranscribeStage {
         let model_path = model_dir.ensure(&model, cancel, |done, total| {
             shared.emit(Event::Progress {
                 session: session_id,
+                stage: JobStage::Transcribe,
                 step: Step::Model { done, total },
                 fraction: 0.0,
             });
@@ -157,7 +160,7 @@ impl TranscribeStage {
                 let done = start as f32 + p.clamp(0.0, 1.0) * len as f32;
                 let _ = events.send(progress(
                     session_id,
-                    step,
+                    step.clone(),
                     AUDIO_SHARE + (1.0 - AUDIO_SHARE) * done / total as f32,
                 ));
             };
@@ -190,6 +193,7 @@ impl TranscribeStage {
 fn progress(session: SessionId, step: Step, fraction: f32) -> Event {
     Event::Progress {
         session,
+        stage: JobStage::Transcribe,
         step,
         fraction,
     }

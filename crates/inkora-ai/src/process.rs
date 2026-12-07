@@ -50,9 +50,58 @@ pub(crate) fn find_program(name: &str, configured: Option<&Path>) -> Option<Path
     None
 }
 
+/// What an npm `.cmd` shim really runs.
+#[derive(Debug, PartialEq)]
+enum Shim {
+    /// A script, with the node to run it.
+    Node { node: PathBuf, script: PathBuf },
+    /// A native program shipped in the package.
+    Exe(PathBuf),
+}
+
+/// Reads an npm `.cmd` shim. Going around it avoids `cmd.exe`: it mangles
+/// arguments with quotes or `%`, and cannot find `node` when `PATH` is
+/// very long.
+fn npm_shim(program: &Path) -> Option<Shim> {
+    let ext = program.extension()?.to_string_lossy().to_lowercase();
+    if ext != "cmd" {
+        return None;
+    }
+    let text = std::fs::read_to_string(program).ok()?;
+    let start = text.find("\"%dp0%\\node_modules\\")? + "\"%dp0%\\".len();
+    let rest = &text[start..];
+    let script = &rest[..rest.find('"')?];
+    let dir = program.parent()?;
+    let script = dir.join(script);
+    if !script.is_file() {
+        return None;
+    }
+    if script
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Some(Shim::Exe(script));
+    }
+    let local = dir.join("node.exe");
+    let node = if local.is_file() {
+        local
+    } else {
+        find_program("node", None)?
+    };
+    Some(Shim::Node { node, script })
+}
+
 /// Hidden window, below-normal priority: the user keeps working meanwhile.
 pub(crate) fn command(program: &Path) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = match npm_shim(program) {
+        Some(Shim::Node { node, script }) => {
+            let mut c = Command::new(node);
+            c.arg(script);
+            c
+        }
+        Some(Shim::Exe(exe)) => Command::new(exe),
+        None => Command::new(program),
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -198,5 +247,48 @@ mod tests {
         assert!(!looks_like_usage_limit("model not found"));
         assert!(looks_like_signed_out("Invalid API key · Please run /login"));
         assert!(!looks_like_signed_out("connection reset"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shim_tests {
+    use super::*;
+
+    #[test]
+    fn npm_shims_run_their_script_with_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("node_modules/@x/tool/bin/tool.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        std::fs::write(dir.path().join("node.exe"), "").unwrap();
+        let shim = dir.path().join("tool.cmd");
+        std::fs::write(
+            &shim,
+            r#"@ECHO off
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\@x\tool\bin\tool.js" %*
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            npm_shim(&shim),
+            Some(Shim::Node {
+                node: dir.path().join("node.exe"),
+                script: dir.path().join(r"node_modules\@x\tool\bin\tool.js"),
+            })
+        );
+        assert!(npm_shim(&dir.path().join("node.exe")).is_none());
+
+        // Shims that start a native program run it directly.
+        let exe = dir.path().join("node_modules/@x/cli/bin/cli.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let shim = dir.path().join("cli.cmd");
+        std::fs::write(&shim, r#""%dp0%\node_modules\@x\cli\bin\cli.exe"   %*"#).unwrap();
+        assert_eq!(
+            npm_shim(&shim),
+            Some(Shim::Exe(
+                dir.path().join(r"node_modules\@x\cli\bin\cli.exe")
+            ))
+        );
     }
 }

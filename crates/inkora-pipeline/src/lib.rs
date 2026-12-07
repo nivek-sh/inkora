@@ -1,12 +1,16 @@
 //! Background processing of sessions.
 //!
-//! A single worker thread takes sessions from a queue and runs their stages
-//! (for now, transcription). It works from the media file on disk and its own
-//! database connection, so it keeps going while the window is minimized,
-//! another session is open or the video is paused, and nothing is played
-//! aloud. Every step is saved: closing the app mid-way resumes from the last
-//! finished chunk on the next start.
+//! A single worker thread takes jobs from a queue and runs them:
+//! transcription and analysis (frames, OCR and the AI outputs). It works from
+//! the media file on disk and its own database connection, so it keeps going
+//! while the window is minimized, another session is open or the video is
+//! paused, and nothing is played aloud. Every step is saved: closing the app
+//! mid-way resumes from the last finished step on the next start.
+//!
+//! An AI provider that hits its usage limit pauses the analysis instead of
+//! failing it; the job goes on by itself when the limit resets.
 
+mod analyze;
 mod transcribe;
 mod worker;
 
@@ -17,59 +21,145 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::Result;
-use inkora_core::{JobStage, JobStatus, SessionId, TranscribeOptions};
+use anyhow::{Context, Result};
+use inkora_core::{BriefPlan, JobStage, JobStatus, SessionId, Timestamp, TranscribeOptions};
 use inkora_store::Store;
+use serde::{Deserialize, Serialize};
+
+pub use analyze::{AnalyzeStep, PROMPTS_VERSION, load_ai_settings, save_ai_settings};
 
 /// What the worker is doing for a session.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     /// Downloading the Whisper model: bytes done / total.
-    Model { done: u64, total: u64 },
+    Model {
+        done: u64,
+        total: u64,
+    },
     /// Decoding the audio track from the media file.
     Audio,
     /// Loading the model into memory (GPU or CPU).
     Loading,
     /// Transcribing chunk `chunk` (0-based) of `chunks`.
-    Transcribe { chunk: usize, chunks: usize },
+    Transcribe {
+        chunk: usize,
+        chunks: usize,
+    },
+    Analyze(AnalyzeStep),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Queued(SessionId),
+    Queued {
+        session: SessionId,
+        stage: JobStage,
+    },
     /// `fraction` is the overall progress of the job, 0–1.
     Progress {
         session: SessionId,
+        stage: JobStage,
         step: Step,
         fraction: f32,
     },
     /// New transcript segments were saved; reload them.
     TranscriptUpdated(SessionId),
-    Finished(SessionId),
+    /// An AI output, the plan or the screenshots changed; reload them.
+    OutputsUpdated(SessionId),
+    Finished {
+        session: SessionId,
+        stage: JobStage,
+    },
     Failed {
         session: SessionId,
+        stage: JobStage,
         error: String,
     },
-    Cancelled(SessionId),
+    Cancelled {
+        session: SessionId,
+        stage: JobStage,
+    },
+    /// A usage limit: the job goes on by itself at `until`.
+    Paused {
+        session: SessionId,
+        stage: JobStage,
+        until: Timestamp,
+        reason: String,
+    },
+    /// Needs the user: confirm the plan, sign in, choose a provider…
+    Waiting {
+        session: SessionId,
+        stage: JobStage,
+        reason: String,
+    },
 }
 
 impl Event {
     pub fn session(&self) -> SessionId {
         match self {
-            Self::Queued(s)
-            | Self::TranscriptUpdated(s)
-            | Self::Finished(s)
-            | Self::Cancelled(s) => *s,
-            Self::Progress { session, .. } | Self::Failed { session, .. } => *session,
+            Self::TranscriptUpdated(s) | Self::OutputsUpdated(s) => *s,
+            Self::Queued { session, .. }
+            | Self::Progress { session, .. }
+            | Self::Finished { session, .. }
+            | Self::Failed { session, .. }
+            | Self::Cancelled { session, .. }
+            | Self::Paused { session, .. }
+            | Self::Waiting { session, .. } => *session,
+        }
+    }
+
+    pub fn stage(&self) -> Option<JobStage> {
+        match self {
+            Self::TranscriptUpdated(_) | Self::OutputsUpdated(_) => None,
+            Self::Queued { stage, .. }
+            | Self::Progress { stage, .. }
+            | Self::Finished { stage, .. }
+            | Self::Failed { stage, .. }
+            | Self::Cancelled { stage, .. }
+            | Self::Paused { stage, .. }
+            | Self::Waiting { stage, .. } => Some(*stage),
         }
     }
 }
 
+/// Options of the analysis stage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyzeOptions {}
+
+type JobKey = (SessionId, JobStage);
+
 #[derive(Default)]
 struct Queue {
-    pending: VecDeque<SessionId>,
-    current: Option<(SessionId, Arc<AtomicBool>)>,
+    pending: VecDeque<JobKey>,
+    /// Paused jobs and when they may go on.
+    delayed: Vec<(JobKey, Timestamp)>,
+    current: Option<(JobKey, Arc<AtomicBool>)>,
     shutdown: bool,
+}
+
+impl Queue {
+    fn contains(&self, key: JobKey) -> bool {
+        self.pending.contains(&key)
+            || self.delayed.iter().any(|(k, _)| *k == key)
+            || self.current.as_ref().is_some_and(|(k, _)| *k == key)
+    }
+
+    /// Queues the job; a session's transcription goes before its analysis.
+    fn push(&mut self, key: JobKey) {
+        self.delayed.retain(|(k, _)| *k != key);
+        if self.pending.contains(&key) || self.current.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        if key.1 == JobStage::Transcribe
+            && let Some(i) = self
+                .pending
+                .iter()
+                .position(|k| *k == (key.0, JobStage::Analyze))
+        {
+            self.pending.insert(i, key);
+        } else {
+            self.pending.push_back(key);
+        }
+    }
 }
 
 pub(crate) struct Shared {
@@ -114,11 +204,14 @@ impl Pipeline {
         });
         {
             let mut q = shared.queue.lock().unwrap();
-            for (session, stage) in pending {
-                if stage == JobStage::Transcribe && !q.pending.contains(&session) {
-                    tracing::info!(%session, "resuming pending transcription");
-                    q.pending.push_back(session);
-                    shared.emit(Event::Queued(session));
+            for (session, stage, resume_at) in pending {
+                tracing::info!(%session, stage = stage.as_str(), "resuming pending job");
+                match resume_at {
+                    Some(at) => q.delayed.push(((session, stage), at)),
+                    None => {
+                        q.push((session, stage));
+                        shared.emit(Event::Queued { session, stage });
+                    }
                 }
             }
         }
@@ -135,26 +228,25 @@ impl Pipeline {
         ))
     }
 
+    fn enqueue(&self, session: SessionId, stage: JobStage) {
+        self.shared.queue.lock().unwrap().push((session, stage));
+        self.shared.emit(Event::Queued { session, stage });
+        self.shared.wake.notify_one();
+    }
+
     /// Queues (or re-queues) the transcription of `session`.
     pub fn transcribe(&self, session: SessionId, options: &TranscribeOptions) -> Result<()> {
         self.shared
             .store()
             .queue_job(session, JobStage::Transcribe, options)?;
-        let mut q = self.shared.queue.lock().unwrap();
-        let running = q.current.as_ref().is_some_and(|(s, _)| *s == session);
-        if !running && !q.pending.contains(&session) {
-            q.pending.push_back(session);
-        }
-        drop(q);
-        self.shared.emit(Event::Queued(session));
-        self.shared.wake.notify_one();
+        self.enqueue(session, JobStage::Transcribe);
         Ok(())
     }
 
     /// Transcribes `session` again from the start, discarding resume state.
     /// Does nothing while that session's job is running.
     pub fn retranscribe(&self, session: SessionId, options: &TranscribeOptions) -> Result<()> {
-        if self.is_active(session) {
+        if self.is_active(session, JobStage::Transcribe) {
             return Ok(());
         }
         self.shared
@@ -163,35 +255,110 @@ impl Pipeline {
         self.transcribe(session, options)
     }
 
-    /// Stops the session's job: removed from the queue, or aborted if it is
-    /// running (whisper stops within a second or two). Work done so far is kept.
-    pub fn cancel(&self, session: SessionId) -> Result<()> {
-        let mut q = self.shared.queue.lock().unwrap();
-        if let Some((current, flag)) = &q.current
-            && *current == session
-        {
-            flag.store(true, Ordering::Relaxed);
+    /// Queues the analysis of `session`. With the same inputs as last time
+    /// it goes on where it stopped; `fresh` makes every output again.
+    pub fn analyze(&self, session: SessionId, fresh: bool) -> Result<()> {
+        if fresh && self.is_active(session, JobStage::Analyze) {
             return Ok(());
         }
-        let was_queued = q.pending.iter().any(|s| *s == session);
-        q.pending.retain(|s| *s != session);
-        drop(q);
-        if was_queued {
-            self.shared.store().finish_job(
+        // The analysis reads the transcript: make it first if it never ran
+        // or was stopped (a failed one is not retried by itself).
+        let transcribe = {
+            let store = self.shared.store();
+            if fresh {
+                store.reset_job(session, JobStage::Analyze)?;
+            }
+            store.queue_job(session, JobStage::Analyze, &AnalyzeOptions::default())?;
+            match store.job(session, JobStage::Transcribe)? {
+                None => Some(TranscribeOptions::default()),
+                Some(job) if job.status == JobStatus::Cancelled => Some(job.options),
+                Some(_) => None,
+            }
+        };
+        if let Some(options) = transcribe
+            && !self.is_active(session, JobStage::Transcribe)
+        {
+            self.transcribe(session, &options)?;
+        }
+        self.enqueue(session, JobStage::Analyze);
+        Ok(())
+    }
+
+    /// Confirms (possibly edited) plan for the session's current
+    /// instructions and lets a waiting analysis go on.
+    pub fn confirm_plan(&self, session: SessionId, mut plan: BriefPlan) -> Result<()> {
+        {
+            let store = self.shared.store();
+            let brief = store
+                .brief(session)?
+                .context("la sesión no tiene instrucciones")?;
+            plan.confirmed = true;
+            store.set_brief_plan(brief.id, Some(&serde_json::to_string(&plan)?))?;
+        }
+        self.shared.emit(Event::OutputsUpdated(session));
+        let waiting = self
+            .shared
+            .store()
+            .job(session, JobStage::Analyze)?
+            .is_some_and(|j| j.status == JobStatus::Waiting);
+        if waiting {
+            self.shared.store().queue_job(
                 session,
-                JobStage::Transcribe,
-                JobStatus::Cancelled,
-                None,
+                JobStage::Analyze,
+                &AnalyzeOptions::default(),
             )?;
-            self.shared.emit(Event::Cancelled(session));
+            self.enqueue(session, JobStage::Analyze);
         }
         Ok(())
     }
 
-    /// Whether `session` is queued or running.
-    pub fn is_active(&self, session: SessionId) -> bool {
-        let q = self.shared.queue.lock().unwrap();
-        q.pending.contains(&session) || q.current.as_ref().is_some_and(|(s, _)| *s == session)
+    /// Lets every paused or waiting analysis try again now (e.g. after the
+    /// user signed in or changed the provider).
+    pub fn retry_waiting(&self) -> Result<()> {
+        let jobs = self.shared.store().jobs_by_session(JobStage::Analyze)?;
+        for (session, job) in jobs {
+            if matches!(job.status, JobStatus::Paused | JobStatus::Waiting) {
+                self.shared.store().queue_job(
+                    session,
+                    JobStage::Analyze,
+                    &AnalyzeOptions::default(),
+                )?;
+                self.enqueue(session, JobStage::Analyze);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the session's job: removed from the queue, or aborted if it is
+    /// running (whisper stops within a second or two, an AI call at once).
+    /// Work done so far is kept.
+    pub fn cancel(&self, session: SessionId, stage: JobStage) -> Result<()> {
+        let key = (session, stage);
+        let mut q = self.shared.queue.lock().unwrap();
+        if let Some((current, flag)) = &q.current
+            && *current == key
+        {
+            flag.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let was_queued = q.pending.contains(&key) || q.delayed.iter().any(|(k, _)| *k == key);
+        q.pending.retain(|k| *k != key);
+        q.delayed.retain(|(k, _)| *k != key);
+        drop(q);
+        let job = self.shared.store().job(session, stage)?;
+        let waiting = job.is_some_and(|j| j.status == JobStatus::Waiting);
+        if was_queued || waiting {
+            self.shared
+                .store()
+                .finish_job(session, stage, JobStatus::Cancelled, None)?;
+            self.shared.emit(Event::Cancelled { session, stage });
+        }
+        Ok(())
+    }
+
+    /// Whether the session's job of `stage` is queued, paused or running.
+    pub fn is_active(&self, session: SessionId, stage: JobStage) -> bool {
+        self.shared.queue.lock().unwrap().contains((session, stage))
     }
 }
 
@@ -231,5 +398,32 @@ pub fn model_status(root: &std::path::Path) -> ModelStatus {
         size_bytes: model.size,
         installed: models.find(&model).is_some(),
         backend: inkora_transcribe::backend(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcription_goes_before_the_same_sessions_analysis() {
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let mut q = Queue::default();
+        q.push((a, JobStage::Analyze));
+        q.push((b, JobStage::Transcribe));
+        q.push((a, JobStage::Transcribe));
+        q.push((a, JobStage::Analyze));
+        assert_eq!(
+            Vec::from(q.pending.clone()),
+            vec![
+                (a, JobStage::Transcribe),
+                (a, JobStage::Analyze),
+                (b, JobStage::Transcribe)
+            ]
+        );
+        q.delayed.push(((b, JobStage::Analyze), Timestamp(0)));
+        assert!(q.contains((b, JobStage::Analyze)));
+        q.push((b, JobStage::Analyze));
+        assert!(q.delayed.is_empty());
     }
 }

@@ -1,4 +1,5 @@
-//! Full-text search over a session's transcript and notes (FTS5).
+//! Full-text search over a session's transcript, notes and the text read
+//! on its screenshots (FTS5).
 
 use inkora_core::{MediaTime, SessionId};
 use rusqlite::params;
@@ -13,6 +14,8 @@ pub const MATCH_END: char = '\u{3}';
 pub enum SearchSource {
     Transcript,
     Note,
+    /// Text read on a screenshot (OCR).
+    Screen,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +27,7 @@ pub struct SearchHit {
 }
 
 impl Store {
-    /// Transcript segments and notes matching `query`, in time order.
+    /// Transcript segments, notes and screenshots matching `query`, in time order.
     /// Accents and case are ignored; the last word matches as a prefix so
     /// results appear while typing.
     pub fn search(&self, session: SessionId, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
@@ -67,6 +70,25 @@ impl Store {
             let (t, snippet) = row?;
             hits.push(SearchHit {
                 source: SearchSource::Note,
+                t: millis(t),
+                snippet,
+            });
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT f.t_ms, snippet(frames_fts, 0, ?3, ?4, '…', 16)
+             FROM frames_fts JOIN frames f ON f.id = frames_fts.rowid
+             WHERE frames_fts MATCH ?2 AND f.session_id = ?1
+             ORDER BY f.t_ms LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![session.0.to_string(), fts, marks.0, marks.1, limit as i64],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for row in rows {
+            let (t, snippet) = row?;
+            hits.push(SearchHit {
+                source: SearchSource::Screen,
                 t: millis(t),
                 snippet,
             });

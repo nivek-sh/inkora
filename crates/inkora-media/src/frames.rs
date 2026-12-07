@@ -11,8 +11,8 @@ use anyhow::{Context, Result, bail};
 use inkora_core::MediaTime;
 
 /// Size of the grayscale thumbnails of [`sample_gray`].
-pub const THUMB_W: usize = 64;
-pub const THUMB_H: usize = 36;
+pub const THUMB_W: usize = 128;
+pub const THUMB_H: usize = 72;
 
 /// A grayscale thumbnail of the video at `t`.
 #[derive(Debug, Clone)]

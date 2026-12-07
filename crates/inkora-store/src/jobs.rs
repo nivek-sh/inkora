@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use inkora_core::{Job, JobStage, JobStatus, SessionId, Timestamp, TranscribeOptions};
 use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
 
 use crate::{Result, Store, corrupt, parse_session_id};
 
@@ -12,7 +13,7 @@ impl Store {
     pub fn job(&self, session: SessionId, stage: JobStage) -> Result<Option<Job>> {
         self.conn
             .query_row(
-                "SELECT status, progress, options, input_hash, state, error
+                "SELECT status, progress, options, input_hash, state, error, resume_at
                  FROM jobs WHERE session_id = ?1 AND stage = ?2",
                 params![session.0.to_string(), stage.as_str()],
                 |r| {
@@ -23,23 +24,47 @@ impl Store {
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(status, progress, options, input_hash, state, error)| {
-                Ok(Job {
-                    stage,
-                    status: JobStatus::parse(&status)
-                        .ok_or_else(|| corrupt("jobs.status", &status))?,
-                    progress: progress as f32,
-                    options: parse_options(options.as_deref()),
-                    input_hash,
-                    state,
-                    error,
-                })
-            })
+            .map(
+                |(status, progress, options, input_hash, state, error, resume_at)| {
+                    Ok(Job {
+                        stage,
+                        status: JobStatus::parse(&status)
+                            .ok_or_else(|| corrupt("jobs.status", &status))?,
+                        progress: progress as f32,
+                        options: parse_options(options.as_deref()),
+                        input_hash,
+                        state,
+                        error,
+                        resume_at: resume_at.map(Timestamp),
+                    })
+                },
+            )
             .transpose()
+    }
+
+    /// The stage's options as saved by [`Store::queue_job`].
+    pub fn job_options<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        session: SessionId,
+        stage: JobStage,
+    ) -> Result<T> {
+        let json: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT options FROM jobs WHERE session_id = ?1 AND stage = ?2",
+                params![session.0.to_string(), stage.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default())
     }
 
     /// Queues the stage for the session, keeping resume state if the inputs
@@ -48,7 +73,7 @@ impl Store {
         &self,
         session: SessionId,
         stage: JobStage,
-        options: &TranscribeOptions,
+        options: &impl Serialize,
     ) -> Result<()> {
         let options = serde_json::to_string(options).expect("options serialize");
         self.conn.execute(
@@ -56,7 +81,7 @@ impl Store {
              VALUES (?1, ?2, 'queued', 0, ?3, ?4)
              ON CONFLICT (session_id, stage) DO UPDATE SET
                 status = 'queued', options = excluded.options, error = NULL,
-                finished_at = NULL",
+                finished_at = NULL, resume_at = NULL",
             params![
                 session.0.to_string(),
                 stage.as_str(),
@@ -75,7 +100,7 @@ impl Store {
                 status = 'running',
                 state = CASE WHEN input_hash IS ?3 THEN state ELSE NULL END,
                 progress = CASE WHEN input_hash IS ?3 THEN progress ELSE 0 END,
-                input_hash = ?3, error = NULL, started_at = ?4
+                input_hash = ?3, error = NULL, started_at = ?4, resume_at = NULL
              WHERE session_id = ?1 AND stage = ?2",
             params![
                 session.0.to_string(),
@@ -126,7 +151,7 @@ impl Store {
         error: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE jobs SET status = ?3, error = ?4, finished_at = ?5,
+            "UPDATE jobs SET status = ?3, error = ?4, finished_at = ?5, resume_at = NULL,
                 progress = CASE WHEN ?3 = 'done' THEN 1 ELSE progress END
              WHERE session_id = ?1 AND stage = ?2",
             params![
@@ -140,18 +165,42 @@ impl Store {
         Ok(())
     }
 
-    /// Jobs to run at startup, oldest first.
-    pub fn pending_jobs(&self) -> Result<Vec<(SessionId, JobStage)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, stage FROM jobs
-             WHERE status IN ('queued', 'running') ORDER BY created_at",
+    /// Pauses the job until `resume_at` (a usage limit); `reason` is shown.
+    pub fn pause_job(
+        &self,
+        session: SessionId,
+        stage: JobStage,
+        resume_at: Timestamp,
+        reason: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = 'paused', error = ?3, resume_at = ?4
+             WHERE session_id = ?1 AND stage = ?2",
+            params![session.0.to_string(), stage.as_str(), reason, resume_at.0],
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(())
+    }
+
+    /// Jobs to run at startup, oldest first, with the time paused ones may
+    /// go on.
+    pub fn pending_jobs(&self) -> Result<Vec<(SessionId, JobStage, Option<Timestamp>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, stage, CASE WHEN status = 'paused' THEN resume_at END
+             FROM jobs WHERE status IN ('queued', 'running', 'paused') ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
         rows.map(|row| {
-            let (id, stage) = row?;
+            let (id, stage, resume_at) = row?;
             Ok((
                 parse_session_id(&id)?,
                 JobStage::parse(&stage).ok_or_else(|| corrupt("jobs.stage", &stage))?,
+                resume_at.map(Timestamp),
             ))
         })
         .collect()
