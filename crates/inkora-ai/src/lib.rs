@@ -40,7 +40,7 @@ use serde_json::Value;
 
 pub use json::extract_json;
 pub use mock::MockProvider;
-pub use settings::AiSettings;
+pub use settings::{AiSettings, AiTask, TaskChoice};
 
 /// One request to a model.
 #[derive(Debug, Clone)]

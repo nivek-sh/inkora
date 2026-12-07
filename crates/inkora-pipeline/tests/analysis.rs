@@ -8,6 +8,8 @@
 //! INKORA_OPTION_DIR=<dir> INKORA_MODELS_DIR=<repo>/models \
 //! INKORA_TEST_PROVIDER=claudecode   # codex, opencode, antigravity, openaicompatible…
 //! INKORA_TEST_MODEL=haiku           # optional
+//! INKORA_TEST_TASKS='{"map":{"provider":"codex"},"vision":{"provider":"claudecode","model":"haiku"}}'
+//!                                    # optional: who does each task
 //! cargo test -p inkora-pipeline --test analysis -- --ignored --nocapture
 //! ```
 
@@ -15,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use inkora_ai::AiTask;
 use inkora_core::{
     Guide, JobStage, MediaRef, OutputKind, Session, SessionMap, SessionSource, TranscribeOptions,
 };
@@ -76,6 +79,9 @@ fn guide_names_the_option_changed_on_screen() {
             config.base_url = Some(url);
         }
         settings.text = Some(provider.clone());
+        if let Ok(tasks) = std::env::var("INKORA_TEST_TASKS") {
+            settings.tasks = serde_json::from_str(&tasks).expect("INKORA_TEST_TASKS");
+        }
         save_ai_settings(&store, &settings).unwrap();
         session
     };
@@ -93,6 +99,35 @@ fn guide_names_the_option_changed_on_screen() {
     eprintln!("analysis done in {:.1?}", started.elapsed());
 
     let store = Store::open(&root).unwrap();
+    // Each AI call went to the provider and model chosen for its task.
+    let settings = load_ai_settings(&store);
+    let runs = store.ai_runs(Some(session.id), 200).unwrap();
+    for run in &runs {
+        eprintln!(
+            "{:<13} {:>6} ms  {} · {}",
+            run.step,
+            run.duration_ms,
+            run.provider,
+            run.model.as_deref().unwrap_or("-")
+        );
+        let task = match run.step.as_str() {
+            "plan" => AiTask::Plan,
+            "mapa" => AiTask::Map,
+            "vision" => AiTask::Vision,
+            "resumen" => AiTask::Summary,
+            "guia" => AiTask::Guide,
+            _ => AiTask::Custom,
+        };
+        let expected = settings.for_task(task).unwrap();
+        assert_eq!(run.provider, expected.name, "{} went elsewhere", run.step);
+        if let (Some(want), Some(got)) = (&expected.model, &run.model) {
+            assert!(
+                got.contains(want.as_str()),
+                "{}: model {got}, expected {want}",
+                run.step
+            );
+        }
+    }
     for s in store.transcript(session.id).unwrap() {
         eprintln!("[{}] {}", s.start, s.text);
     }

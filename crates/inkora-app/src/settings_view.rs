@@ -1,7 +1,10 @@
-//! AI settings: which provider writes and which one looks at the
-//! screenshots, the subscription CLIs found on this computer and their
-//! sign-in, models, effort, API keys, a connection test, local-only mode
-//! and the OCR language.
+//! AI settings, in two pages: which provider and model does each part of
+//! the analysis (`tasks`), and the providers themselves (the subscription
+//! CLIs found on this computer and their sign-in, default model and
+//! effort, API keys, a connection test), plus local-only mode and the OCR
+//! language.
+
+mod tasks;
 
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -43,10 +46,18 @@ struct Card {
     testing: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Tasks,
+    Providers,
+}
+
 pub struct SettingsView {
     store: SharedStore,
     jobs: Entity<Jobs>,
     settings: AiSettings,
+    page: Page,
+    tasks: tasks::TaskPage,
     cards: Vec<Card>,
     open: Option<String>,
     changed: bool,
@@ -155,10 +166,19 @@ impl SettingsView {
             });
         }
         let open = settings.text.clone();
+        let tasks = tasks::TaskPage::new(&settings, window, cx, &mut subscriptions);
+        // Without a provider there is nothing to assign yet.
+        let page = if settings.text.is_some() {
+            Page::Tasks
+        } else {
+            Page::Providers
+        };
         let mut view = Self {
             store,
             jobs,
             settings,
+            page,
+            tasks,
             cards,
             open,
             changed: false,
@@ -302,8 +322,9 @@ impl SettingsView {
     fn pick_model(&mut self, id: &str, model: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(card) = self.cards.iter().find(|c| c.id == id) {
             let input = card.model.clone();
-            // Its Change event saves the setting.
-            input.update(cx, |i, cx| i.set_value(model, window, cx));
+            // `set_value` emits no Change event: save here.
+            input.update(cx, |i, cx| i.set_value(model.clone(), window, cx));
+            self.set_field(id, Field::Model, model, cx);
         }
     }
 
@@ -433,15 +454,16 @@ impl SettingsView {
         );
         let id = card.id.clone();
         let open = self.open.as_deref() == Some(id.as_str());
-        let is_text = self.settings.text.as_deref() == Some(id.as_str());
-        let is_vision = self.settings.vision.as_deref() == Some(id.as_str());
+        let is_default = self.settings.text.as_deref() == Some(id.as_str());
         let (status, ok) = self.status_line(&config, card);
         let mut roles = Vec::new();
-        if is_text {
-            roles.push("Texto");
+        if is_default {
+            roles.push("Predeterminado".to_string());
         }
-        if is_vision || (is_text && self.settings.vision.is_none()) {
-            roles.push("Capturas");
+        match self.tasks_using(&id) {
+            0 => {}
+            1 => roles.push("1 tarea".into()),
+            n => roles.push(format!("{n} tareas")),
         }
 
         let header = {
@@ -573,7 +595,7 @@ impl SettingsView {
             // Model, with the provider's list when it has one.
             let id2 = id.clone();
             body = body.child(field(
-                "Modelo",
+                "Modelo predeterminado (cada tarea puede usar otro)",
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&card.model).small()))
@@ -660,7 +682,7 @@ impl SettingsView {
                             })),
                     );
                 }
-                body = body.child(field("Esfuerzo de razonamiento", row));
+                body = body.child(field("Esfuerzo predeterminado", row));
             }
 
             if kind == ProviderKind::OpenAiCompatible {
@@ -680,35 +702,21 @@ impl SettingsView {
                 );
             }
 
-            // Roles and the connection test.
-            let (id_text, id_vision, id_test) = (id.clone(), id.clone(), id.clone());
+            // Default role and the connection test.
+            let (id_default, id_test) = (id.clone(), id.clone());
             body = body.child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        Button::new("use-text")
+                        Button::new("use-default")
                             .small()
-                            .label("Usar para el texto")
-                            .selected(is_text)
-                            .when(!is_text, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.text = Some(id_text.clone());
-                                this.save(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("use-vision")
-                            .small()
-                            .ghost()
-                            .label("Usar para las capturas")
-                            .selected(is_vision)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let id = id_vision.clone();
-                                this.settings.vision = (this.settings.vision.as_deref()
-                                    != Some(id.as_str()))
-                                .then_some(id);
-                                this.save(cx);
+                            .label("Usar como predeterminado")
+                            .tooltip("Hace todas las tareas a las que no les elijas otro proveedor")
+                            .selected(is_default)
+                            .when(!is_default, |b| b.primary())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.make_default(&id_default, window, cx)
                             })),
                     )
                     .child(div().flex_1())
@@ -754,20 +762,12 @@ fn field(label: &str, control: impl IntoElement) -> impl IntoElement {
         .child(control)
 }
 
-impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl SettingsView {
+    fn render_providers(&self, cx: &mut Context<Self>) -> AnyElement {
         let cards: Vec<AnyElement> = (0..self.cards.len())
             .map(|i| self.render_card(i, cx))
             .collect();
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let name = |id: Option<&String>| {
-            id.and_then(|id| self.settings.get(id))
-                .map(|p| p.name.clone())
-        };
-        let text = name(self.settings.text.as_ref()).unwrap_or_else(|| "ninguno".into());
-        let vision =
-            name(self.settings.vision.as_ref()).unwrap_or_else(|| "el mismo que el texto".into());
+        let muted = cx.theme().muted_foreground;
         let ocr = self.settings.ocr_language.clone();
         let ocr_button = |id: &'static str, label: &'static str, value: Option<&'static str>| {
             Button::new(id)
@@ -780,6 +780,74 @@ impl Render for SettingsView {
                     this.save(cx);
                 }))
         };
+        v_flex()
+            .gap_4()
+            .child(div().text_sm().text_color(muted).child(
+                "Con Claude Code, Codex, OpenCode o Antigravity se usa tu suscripción: \
+                 Inkora ejecuta el programa instalado con tu sesión, sin claves. \
+                 También puedes usar una API o un modelo local.",
+            ))
+            .child(v_flex().gap_2().children(cards))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Privacidad y lectura de pantalla"),
+                    )
+                    .child(
+                        Checkbox::new("local-only")
+                            .label("Solo local (experimental): nada sale del equipo")
+                            .checked(self.settings.local_only)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.local_only = *checked;
+                                this.save(cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .mr_2()
+                                    .child("Idioma del texto en pantalla (OCR):"),
+                            )
+                            .child(ocr_button("ocr-auto", "El de Windows", None))
+                            .child(ocr_button("ocr-es", "Español", Some("es")))
+                            .child(ocr_button("ocr-en", "Inglés", Some("en-US"))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.page {
+            Page::Tasks => self.render_tasks(cx),
+            Page::Providers => self.render_providers(cx),
+        };
+        let page = self.page;
+        let tab = |id: &'static str, label: &'static str, which: Page| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .selected(page == which)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.page = which;
+                    cx.notify();
+                }))
+        };
+        let tabs = h_flex()
+            .gap_1()
+            .child(tab("page-tasks", "Qué modelo hace qué", Page::Tasks))
+            .child(tab("page-providers", "Proveedores", Page::Providers));
+        let theme = cx.theme();
 
         v_flex()
             .id("ai-settings")
@@ -809,55 +877,13 @@ impl Render for SettingsView {
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             ),
                     )
-                    .child(div().text_sm().text_color(muted).child(
-                        "Con Claude Code, Codex, OpenCode o Antigravity se usa tu suscripción: \
-                         Inkora ejecuta el programa instalado con tu sesión, sin claves. \
-                         También puedes usar una API o un modelo local.",
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Texto: {text} · Capturas: {vision}")),
-                    )
+                    .child(tabs)
                     .children(
                         self.error
                             .clone()
                             .map(|e| div().text_sm().text_color(theme.danger).child(e)),
                     )
-                    .child(v_flex().gap_2().children(cards))
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Privacidad y lectura de pantalla"),
-                            )
-                            .child(
-                                Checkbox::new("local-only")
-                                    .label("Solo local (experimental): nada sale del equipo")
-                                    .checked(self.settings.local_only)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.settings.local_only = *checked;
-                                        this.save(cx);
-                                    })),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .mr_2()
-                                            .child("Idioma del texto en pantalla (OCR):"),
-                                    )
-                                    .child(ocr_button("ocr-auto", "El de Windows", None))
-                                    .child(ocr_button("ocr-es", "Español", Some("es")))
-                                    .child(ocr_button("ocr-en", "Inglés", Some("en-US"))),
-                            ),
-                    ),
+                    .child(content),
             )
     }
 }

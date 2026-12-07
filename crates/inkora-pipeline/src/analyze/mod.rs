@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
-use inkora_ai::{AiSettings, Request};
+use inkora_ai::{AiSettings, AiTask, Request};
 use inkora_core::{
     Block, BriefPlan, Chapter, Document, Guide, GuideStep, JobStage, MediaTime, Moment, OutputKind,
     PlannedOutput, Session, SessionId, SessionMap, Summary, SummarySection, TimedText, Timestamp,
@@ -231,14 +231,9 @@ impl Run<'_> {
         title: &str,
         body: &T,
         brief: Option<inkora_core::BriefId>,
-        vision: bool,
+        task: AiTask,
     ) -> Result<()> {
-        let provider = if vision {
-            self.ai.vision()
-        } else {
-            self.ai.text.as_ref()
-        };
-        let config = provider.config();
+        let config = self.ai.for_task(task).config();
         self.shared.store().save_output(
             self.id,
             kind,
@@ -306,7 +301,7 @@ impl Run<'_> {
             self.latest::<SessionMap>(OutputKind::Map)?
         } else {
             let map = self.make_map(&index, &focus)?;
-            self.save(OutputKind::Map, "Mapa", &map, brief_id, false)?;
+            self.save(OutputKind::Map, "Mapa", &map, brief_id, AiTask::Map)?;
             self.mark_done("map", 0.3)?;
             map
         };
@@ -322,7 +317,13 @@ impl Run<'_> {
             self.progress(AnalyzeStep::Summary, 0.75);
             let summary = self.make_summary(&map, &focus)?;
             let title = summary.title.clone();
-            self.save(OutputKind::Summary, &title, &summary, brief_id, false)?;
+            self.save(
+                OutputKind::Summary,
+                &title,
+                &summary,
+                brief_id,
+                AiTask::Summary,
+            )?;
             self.mark_done("summary", 0.83)?;
         }
 
@@ -332,7 +333,7 @@ impl Run<'_> {
             self.progress(AnalyzeStep::Guide, 0.83);
             let guide = self.make_guide(&map, &focus)?;
             let title = guide.title.clone();
-            self.save(OutputKind::Guide, &title, &guide, brief_id, false)?;
+            self.save(OutputKind::Guide, &title, &guide, brief_id, AiTask::Guide)?;
             self.mark_done("guide", 0.9)?;
         }
 
@@ -355,7 +356,7 @@ impl Run<'_> {
                     OutputKind::Literal => self.make_literal(out, &index, fraction)?,
                     _ => self.make_custom(out, &map, &focus)?,
                 };
-                self.save(out.kind, &out.title, &doc, brief_id, false)?;
+                self.save(out.kind, &out.title, &doc, brief_id, AiTask::Custom)?;
                 self.mark_done(&key, 0.9 + 0.1 * (i + 1) as f32 / count as f32)?;
             }
         }
@@ -386,7 +387,7 @@ impl Run<'_> {
             self.shared,
             self.id,
             "plan",
-            self.ai.text.as_ref(),
+            self.ai.for_task(AiTask::Plan),
             request,
             self.cancel,
         )?;
@@ -466,7 +467,7 @@ impl Run<'_> {
                 self.shared,
                 self.id,
                 "mapa",
-                self.ai.text.as_ref(),
+                self.ai.for_task(AiTask::Map),
                 request,
                 self.cancel,
             )?;
@@ -559,7 +560,7 @@ impl Run<'_> {
             }
             map.moments[i].visual = finding;
             // Saved after each moment: a pause loses nothing.
-            self.save(OutputKind::Map, "Mapa", map, brief, true)?;
+            self.save(OutputKind::Map, "Mapa", map, brief, AiTask::Vision)?;
         }
         Ok(())
     }
@@ -654,7 +655,7 @@ impl Run<'_> {
             self.shared,
             self.id,
             "vision",
-            self.ai.vision(),
+            self.ai.for_task(AiTask::Vision),
             request,
             self.cancel,
         )?;
@@ -704,7 +705,7 @@ impl Run<'_> {
             self.shared,
             self.id,
             "resumen",
-            self.ai.text.as_ref(),
+            self.ai.for_task(AiTask::Summary),
             request,
             self.cancel,
         )?;
@@ -754,7 +755,7 @@ impl Run<'_> {
             self.shared,
             self.id,
             "guia",
-            self.ai.text.as_ref(),
+            self.ai.for_task(AiTask::Guide),
             request,
             self.cancel,
         )?;
@@ -871,7 +872,7 @@ impl Run<'_> {
             self.shared,
             self.id,
             "personalizado",
-            self.ai.text.as_ref(),
+            self.ai.for_task(AiTask::Custom),
             request,
             self.cancel,
         )?;

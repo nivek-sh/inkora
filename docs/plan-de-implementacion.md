@@ -248,7 +248,7 @@ Reglas comunes:
   - Ajustes detecta cada CLI en el `PATH` (o en una ruta elegida), muestra su versión y si hay sesión iniciada, y ofrece *Probar conexión*.
   - *Iniciar sesión* abre una terminal con el comando propio del agente (`claude auth login`, `codex login`, `opencode auth login`, el inicio de sesión de `agy`), que usa el navegador.
   - Si un CLI falta, se enlaza su instalador oficial. A diferencia de T3 Code, Inkora no lo instala él mismo en la fase 3.
-- **Modelo y esfuerzo**: se eligen en Ajustes por proveedor, y también por tarea (texto o visión).
+- **Modelo y esfuerzo**: cada proveedor tiene los suyos por defecto. En la página *Qué modelo hace qué* de Ajustes, cada tarea del análisis (entender las instrucciones, capítulos y momentos, capturas, resumen, guía y salidas personalizadas) puede usar otro proveedor, o el mismo con otro modelo y esfuerzo. Las tareas sin elección propia usan el proveedor predeterminado.
 - **Cupos**:
   - Si la suscripción se queda sin cupo, la etapa queda en pausa (no fallida) con la ventana agotada y la hora de reinicio, y se retoma sola a esa hora o a mano.
   - Ajustes muestra los cupos restantes cuando el CLI los informa (`agy usage`; los límites de Claude y Codex; los de OpenCode Go).
@@ -387,7 +387,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - **Exportación (`inkora-export`):** Markdown con carpeta de capturas, HTML autocontenido (tema claro y oscuro) y DOCX, con enlaces `inkora://sesion/<id>?t=<ms>` a cada instante.
 - **App:**
   - Pestaña *IA* con estado y controles (analizar, detener, reintentar, volver a analizar), tarjeta para confirmar el plan, selector de salidas y documento con capturas y tiempos que saltan en el video.
-  - Pantalla *Ajustes de IA*: detección de los CLIs con versión y sesión, *Iniciar sesión*, modelo (con la lista del proveedor), esfuerzo, URL y clave, *Probar conexión*, rol de texto o capturas, modo solo local e idioma del OCR.
+  - Pantalla *Ajustes de IA*: detección de los CLIs con versión y sesión, *Iniciar sesión*, modelo (con la lista del proveedor), esfuerzo, URL y clave, *Probar conexión*, proveedor predeterminado, modo solo local e idioma del OCR. La página *Qué modelo hace qué* asigna proveedor, modelo y esfuerzo a cada tarea; sirve para repartir el trabajo entre varias suscripciones o para usar, con una sola, un modelo potente en capítulos y momentos y uno rápido en las capturas.
 
 Criterios de salida:
 
@@ -400,7 +400,7 @@ Criterios de salida:
    | OpenCode Go | 71 s |
    | Antigravity | 93 s |
 
-   En la app, la guía se ve con la captura marcada y el tiempo salta en el video.
+   También pasa repartiendo las tareas: Codex para capítulos y momentos, Claude Code con haiku para las capturas y con sonnet para resumen y guía (`INKORA_TEST_TASKS`); el registro de llamadas confirma a quién fue cada una. En la app, la guía se ve con la captura marcada y el tiempo salta en el video.
 2. Comprobado con un documento sintético de 3 páginas desplazado con scroll (`scripts/fixtures/documento-desplazado.mjs`): 99,96 % de caracteres correctos, 29 de 29 párrafos y huecos marcados cuando el paso es demasiado grande.
 3. Cumplido para los cuatro agentes, sin API key. La parte del modelo local se aplaza (ver «Pendiente»).
 

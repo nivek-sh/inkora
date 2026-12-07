@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use inkora_ai::{AiError, AiSettings, Provider, Request, Response};
+use inkora_ai::{AiError, AiSettings, AiTask, Provider, ProviderConfig, Request, Response};
 use inkora_core::{SessionId, Timestamp};
 use inkora_store::AiRun;
 use serde::de::DeserializeOwned;
@@ -22,56 +22,66 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs
 const DEFAULT_PAUSE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) struct Ai {
-    pub text: Box<dyn Provider>,
-    /// `None`: the text provider also does the screenshots.
-    vision: Option<Box<dyn Provider>>,
+    /// One per distinct configuration, shared by the tasks that use it.
+    providers: Vec<Box<dyn Provider>>,
+    /// Index into `providers` for each task, in `AiTask::ALL` order.
+    tasks: [usize; AiTask::ALL.len()],
     work_root: PathBuf,
 }
 
 impl Ai {
     /// The providers chosen in the settings, or why the user must step in.
     pub fn from_settings(settings: &AiSettings, work_root: &Path) -> Result<Self, Stop> {
-        let text = settings.text_provider().ok_or_else(|| {
-            Stop::Waiting(
-                "Elige un proveedor de IA en Ajustes → IA para analizar la sesión.".into(),
-            )
-        })?;
-        let check_local = |c: &inkora_ai::ProviderConfig| {
-            if settings.local_only && !inkora_ai::settings::is_local(c) {
-                Err(Stop::Waiting(format!(
-                    "El modo solo local está activo y {} no es local. Elige un modelo local en Ajustes → IA.",
-                    c.name
-                )))
-            } else {
-                Ok(())
+        let mut configs: Vec<ProviderConfig> = Vec::new();
+        let mut tasks = [0; AiTask::ALL.len()];
+        for (slot, task) in tasks.iter_mut().zip(AiTask::ALL) {
+            let config = settings.for_task(task).ok_or_else(|| {
+                Stop::Waiting(
+                    "Elige un proveedor de IA en Ajustes → IA para analizar la sesión.".into(),
+                )
+            })?;
+            if settings.local_only && !inkora_ai::settings::is_local(&config) {
+                return Err(Stop::Waiting(format!(
+                    "El modo solo local está activo y {} («{}») no es local. Elige un modelo \
+                     local en Ajustes → IA.",
+                    config.name,
+                    task.label()
+                )));
             }
-        };
-        check_local(text)?;
-        let vision = match settings.vision_provider() {
-            Some(v) if v.id != text.id => {
-                check_local(v)?;
-                Some(inkora_ai::provider(v.clone()))
-            }
-            _ => None,
-        };
+            *slot = match configs.iter().position(|c| *c == config) {
+                Some(i) => i,
+                None => {
+                    configs.push(config);
+                    configs.len() - 1
+                }
+            };
+        }
         Ok(Self {
-            text: inkora_ai::provider(text.clone()),
-            vision,
+            providers: configs.into_iter().map(inkora_ai::provider).collect(),
+            tasks,
             work_root: work_root.to_path_buf(),
         })
     }
 
-    pub fn vision(&self) -> &dyn Provider {
-        self.vision.as_deref().unwrap_or(self.text.as_ref())
+    /// The provider that does `task`.
+    pub fn for_task(&self, task: AiTask) -> &dyn Provider {
+        let i = AiTask::ALL.iter().position(|t| *t == task).unwrap_or(0);
+        self.providers[self.tasks[i]].as_ref()
     }
 
-    /// Identifies the providers and models, for the input hash.
+    /// Identifies who does each task, for the input hash.
     pub fn fingerprint(&self) -> String {
-        let id = |p: &dyn Provider| {
-            let c = p.config();
-            format!("{}:{:?}:{:?}:{:?}", c.id, c.model, c.effort, c.base_url)
-        };
-        format!("{}|{}", id(self.text.as_ref()), id(self.vision()))
+        AiTask::ALL
+            .iter()
+            .map(|t| {
+                let c = self.for_task(*t).config();
+                format!(
+                    "{t:?}={}:{:?}:{:?}:{:?}",
+                    c.id, c.model, c.effort, c.base_url
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     /// Empty work folder for a step; CLI agents run there.

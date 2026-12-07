@@ -133,10 +133,20 @@ impl AiPanel {
             .and_then(|b| store.brief_plan(b.id).ok().flatten())
             .and_then(|json| serde_json::from_str(&json).ok());
         let settings = inkora_pipeline::load_ai_settings(&store);
-        self.provider = settings.text_provider().map(|p| match &p.model {
-            Some(m) => format!("{} · {m}", p.name),
-            None => p.name.clone(),
-        });
+        // Who does the work, in a few words: one name, or each distinct one.
+        let mut who: Vec<String> = Vec::new();
+        for task in inkora_ai::AiTask::ALL {
+            if let Some(p) = settings.for_task(task) {
+                let name = match &p.model {
+                    Some(m) => format!("{} · {m}", p.name),
+                    None => p.name.clone(),
+                };
+                if !who.contains(&name) {
+                    who.push(name);
+                }
+            }
+        }
+        self.provider = (!who.is_empty()).then(|| who.join(" + "));
         drop(store);
 
         let still_there = self.selected.as_ref().is_some_and(|(kind, title)| {

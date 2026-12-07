@@ -120,9 +120,7 @@ impl ClaudeCode {
                 .unwrap_or_else(|| result["subtype"].to_string());
             return Err(classify(&message));
         }
-        let model = result["modelUsage"]
-            .as_object()
-            .and_then(|m| m.keys().next().cloned());
+        let model = main_model(&result["modelUsage"], self.config.model.as_deref());
         Ok(Response {
             text: result["result"].as_str().unwrap_or_default().to_owned(),
             structured: result
@@ -152,6 +150,32 @@ fn classify(message: &str) -> AiError {
     } else {
         AiError::Provider(format!("Claude Code: {message}"))
     }
+}
+
+/// The model that gave the answer. `modelUsage` also lists the small side
+/// calls Claude Code makes with another model (usually haiku), so it is the
+/// one asked for, else the one that read the most context.
+fn main_model(usage: &Value, requested: Option<&str>) -> Option<String> {
+    let models = usage.as_object()?;
+    if let Some(want) = requested
+        && let Some(name) = models.keys().find(|k| k.contains(want))
+    {
+        return Some(name.clone());
+    }
+    let context = |v: &Value| {
+        [
+            "inputTokens",
+            "cacheReadInputTokens",
+            "cacheCreationInputTokens",
+        ]
+        .iter()
+        .map(|k| v[*k].as_u64().unwrap_or(0))
+        .sum::<u64>()
+    };
+    models
+        .iter()
+        .max_by_key(|(_, v)| context(v))
+        .map(|(k, _)| k.clone())
 }
 
 /// Only a rejection of images as such marks a model text-only, not a size or
@@ -221,6 +245,29 @@ impl Provider for ClaudeCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_model_is_not_the_side_call() {
+        // As printed by `claude -p --model sonnet` (2.1.337).
+        let usage = json!({
+            "claude-haiku-5-5": {"inputTokens": 1171, "outputTokens": 19,
+                "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+            "claude-sonnet-5-5": {"inputTokens": 2, "outputTokens": 4,
+                "cacheReadInputTokens": 3501, "cacheCreationInputTokens": 3504},
+        });
+        assert_eq!(
+            main_model(&usage, Some("sonnet")).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            main_model(&usage, None).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            main_model(&usage, Some("haiku")).as_deref(),
+            Some("claude-haiku-5-5")
+        );
+    }
 
     #[test]
     fn classifies_claude_errors() {

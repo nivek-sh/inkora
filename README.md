@@ -19,7 +19,7 @@ Aplicación de escritorio que convierte una grabación de pantalla en material d
   - resumen y guía paso a paso con capturas y tiempos que saltan en el video;
   - salidas que pidan tus instrucciones, incluido el texto literal de un documento recorrido con scroll.
   - Antes de seguir tus instrucciones te muestra cómo las entendió para que lo confirmes.
-- La IA puede ser tu suscripción sin API key (Claude Code, Codex, OpenCode u Antigravity, con el programa instalado y la sesión iniciada), una API (Anthropic u otra compatible con OpenAI) o, de forma experimental, un modelo local. Se configura en *Ajustes de IA*. Si se acaba el cupo, el análisis se pausa y sigue solo cuando se renueva.
+- La IA puede ser tu suscripción sin API key (Claude Code, Codex, OpenCode u Antigravity, con el programa instalado y la sesión iniciada), una API (Anthropic u otra compatible con OpenAI) o, de forma experimental, un modelo local. Se configura en *Ajustes de IA*, donde también eliges qué proveedor y modelo hace cada tarea (por ejemplo, uno potente para los capítulos y uno rápido para las capturas, o cada tarea con una suscripción distinta). Si se acaba el cupo, el análisis se pausa y sigue solo cuando se renueva.
 - Exportar cada resultado a Markdown, HTML autocontenido o Word.
 
 ## Estructura
