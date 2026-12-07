@@ -10,7 +10,7 @@ Inkora es una aplicación de escritorio que convierte una grabación de pantalla
 2. **Notas sincronizadas**: mientras se graba o reproduce, el usuario escribe notas en un panel tipo chat. Cada nota queda anclada a un instante del video.
 3. **Procesamiento**: transcripción local con Whisper. Detección de los momentos donde el locutor *muestra* algo que no *dice*. Análisis visual de esos fotogramas.
 4. **Salidas**: resumen, guía paso a paso con capturas, demo guiada navegable y un chat para preguntar sobre la sesión. Todo enlaza al instante exacto del video.
-5. **IA intercambiable**: modelos locales (Ollama, LM Studio, llama.cpp), API keys (OpenAI, Anthropic, Gemini, OpenRouter) y agentes con suscripción vía ACP o CLI.
+5. **IA intercambiable**: modelos locales (Ollama, LM Studio, llama.cpp), API keys (OpenAI, Anthropic, Gemini, OpenRouter) y agentes con suscripción (Claude Code, Codex, OpenCode Go, Antigravity) usando sus CLIs oficiales, como T3 Code.
 6. **Instrucciones de sesión (prompt inicial)**: texto libre y opcional que el usuario escribe al grabar, al importar o después, y que guía a la IA en dos sentidos:
    - *qué hay en el video o el audio* (por ejemplo, "se muestra un documento Word", "el que habla en inglés es el invitado");
    - *qué salida espera* (formato, nivel de detalle y fidelidad: literal o resumida).
@@ -35,7 +35,7 @@ Inkora es una aplicación de escritorio que convierte una grabación de pantalla
 | Persistencia | **SQLite** (`rusqlite` + migraciones) + FTS5 | Una base global y una carpeta por sesión. |
 | Async / jobs | `tokio` | Pipeline en segundo plano con progreso hacia la UI. |
 | IA (HTTP) | `reqwest` + `serde` + `schemars` | Salidas estructuradas con JSON Schema, validación y reintento. |
-| IA (agentes) | `agent-client-protocol` (ACP) | Desde la fase 3. Claude Code, Codex o Gemini CLI con la suscripción del usuario, mediante sus adaptadores ACP. CLI headless como respaldo (fase 5). |
+| IA (agentes) | CLIs oficiales: `claude`, `codex`, `opencode` (servidor HTTP) y `agy` (ACP vía `agent-client-protocol`) | Desde la fase 3. La suscripción del usuario se usa igual que en T3 Code: un adaptador por proveedor sobre el CLI ya autenticado. |
 | Secretos | `keyring` | API keys en el Administrador de credenciales de Windows, nunca en SQLite. |
 | Logs | `tracing` + archivo rotativo | |
 | Empaquetado | `cargo-packager` o WiX (MSI) | Incluye DLLs y plugins de OBS, FFmpeg y runtime. |
@@ -178,8 +178,10 @@ pub trait Provider: Send + Sync {
 | **OpenAI-compatible** | OpenAI, OpenRouter, Ollama, LM Studio, llama.cpp server, vLLM | Primero: un solo adaptador da local y nube. |
 | **Anthropic** | API de Claude | Segundo. |
 | **Gemini** | API de Gemini | Tercero. |
-| **ACP** | Claude Code, Codex, Gemini CLI y cualquier agente ACP, con la suscripción del usuario | Fase 3, junto al OpenAI-compatible. Inkora lanza el agente como subproceso y habla ACP por stdio (ver abajo). |
-| **CLI headless** | Respaldo para agentes sin ACP | Modo no interactivo con salida JSON. |
+| **Claude Code** | Suscripción Claude Pro/Max, por `claude -p` | Fase 3 (ver abajo). |
+| **Codex** | Suscripción ChatGPT, por `codex exec` | Fase 3 (ver abajo). |
+| **OpenCode** | OpenCode Go y otros proveedores de OpenCode, por su servidor HTTP local | Fase 3 (ver abajo). |
+| **Antigravity** | Cuenta de Google, por `agy acp` (ACP) | Fase 3 (ver abajo). |
 
 Decisiones de esta capa:
 
@@ -190,26 +192,75 @@ Decisiones de esta capa:
 - **Asignación por tarea**: el usuario puede elegir un proveedor para transcripción + texto y otro para visión (por ejemplo, Qwen local para el resumen y un modelo en la nube solo para los fotogramas).
 - **Privacidad**: antes de enviar fotogramas a un proveedor en la nube, confirmación por sesión. Registro visible de qué se envió y a quién. Modo "solo local" que bloquea proveedores remotos.
 
-### Agentes por ACP: usar la suscripción en vez de pagar por tokens
+### Agentes con suscripción: igual que T3 Code
 
-Objetivo: quien ya paga Claude Pro/Max, ChatGPT Plus/Pro o tiene cuenta de Google puede generar resumen, guía y salidas personalizadas sin API key ni coste por token. ACP ([Agent Client Protocol](https://agentclientprotocol.com)) es JSON-RPC por stdio; Inkora actúa como *cliente* (como lo hace un editor) y el agente como servidor.
+Objetivo: quien ya paga una suscripción puede generar resumen, guía y salidas personalizadas sin API key ni coste por token. Se copia la forma en que lo hace [T3 Code](https://github.com/pingdotgg/t3code): Inkora no implementa un login propio, sino que lanza el CLI oficial de cada agente, que usa su propio inicio de sesión. Las credenciales se quedan en el almacén del agente, y Inkora nunca las lee ni las guarda.
 
-- **Agentes previstos**:
-  - Claude Code vía el adaptador `@agentclientprotocol/claude-agent-acp`, que usa la sesión de `claude` ya iniciada;
-  - Codex vía `codex-acp`, que usa la sesión de `codex login`;
-  - Gemini CLI, que habla ACP de forma nativa (`gemini --acp`);
-  - cualquier otro agente ACP con un comando personalizado (programa, argumentos, variables de entorno). Los nombres de paquetes cambian a menudo, así que los tres primeros son solo valores predefinidos editables.
-- **Credenciales**: Inkora nunca ve ni guarda los tokens de la suscripción. El usuario inicia sesión en el CLI oficial; si el agente responde que falta autenticación, Inkora muestra el comando para hacerlo (o lanza el método `authenticate` que el agente anuncie).
-- **Detección**: Ajustes busca `claude`, `codex`, `gemini` y `node`/`npx` en el `PATH`, muestra qué hay instalado y ofrece *Probar conexión* (`initialize` + un prompt mínimo).
-- **El agente solo responde, no actúa**:
-  - cada etapa abre una sesión ACP nueva con `cwd` en un directorio de trabajo temporal de la sesión de Inkora (`work/ai/<etapa>/`), que solo contiene lo que esa etapa envía;
-  - Inkora no anuncia capacidades de terminal ni de escritura de archivos, y responde `reject` a toda petición de permiso (`session/request_permission`);
-  - el resultado es el texto de la respuesta (`agent_message_chunk`), nunca archivos que el agente escriba.
-- **Imágenes**: si el agente anuncia `promptCapabilities.image`, los fotogramas van como bloques de imagen. Si no, se copian al directorio de trabajo y se citan como `resource_link`.
-- **Salidas estructuradas**: los agentes no aceptan JSON Schema nativo, así que se usa el camino de respaldo de la capa (schema en el prompt, validar, un reintento con el error).
-- **Capacidades del adaptador**: `vision` según lo anunciado, `streaming` sí (las actualizaciones de sesión llegan como chunks), `local` no, `json_schema` no. Si el agente expone modelos o modos, se pueden elegir en Ajustes.
-- **Límites de uso**: la suscripción tiene cupos. Un error de límite o cupo deja la etapa en pausa (no fallida) con el mensaje del agente y se reintenta más tarde o a mano; como las etapas son reanudables, no se pierde lo hecho. Un solo prompt a la vez por agente.
-- **Privacidad**: un agente ACP cuenta como proveedor en la nube a efectos de confirmación, registro de envíos y modo solo local.
+Proveedores de la primera versión:
+
+| Proveedor | Suscripción | CLI (versión probada) |
+|---|---|---|
+| **Claude Code** | Claude Pro/Max | `claude` 2.1.337 |
+| **Codex** | ChatGPT Plus/Pro | `codex` 0.174.0 |
+| **OpenCode** | OpenCode Go (y los demás proveedores que OpenCode tenga configurados) | `opencode` 2.4.5 (mínimo 2.0.18) |
+| **Antigravity** | Cuenta de Google; incluye los modelos Claude y GPT si el plan los trae | `agy` 1.5.23 (mínimo 1.5.1; 1.5.22 para ver cupos) |
+
+T3 Code tiene dos caminos por proveedor:
+- **Hilos interactivos**: para Claude, el Claude Agent SDK; para Codex, `codex app-server`; para OpenCode, su servidor HTTP; para Antigravity, ACP.
+- **Generación de texto**: para tareas de fondo como títulos, mensajes de commit o limpieza de dictado. Lanza una ejecución corta por petición, con las herramientas apagadas, salida estructurada y sin dejar rastro en el historial del agente.
+
+Las etapas de análisis de Inkora son exactamente este segundo caso, así que en la fase 3 se implementa ese camino, uno por proveedor:
+
+**Claude Code** (como `ClaudeTextGeneration` de T3 Code)
+- Comando: `claude -p --output-format json --json-schema <schema> --model <m> [--effort <e>] --tools "" --disable-slash-commands --no-session-persistence --strict-mcp-config --permission-mode dontAsk`, con el prompt por stdin.
+- Con imágenes se usa `--input-format stream-json --output-format stream-json --verbose`, porque `claude -p` solo acepta imágenes como bloques de contenido de un mensaje stream-json. Si el modelo rechaza imágenes, se repite sin ellas y se recuerda que ese modelo es solo texto.
+- El resultado se lee de `structured_output`.
+- No se usa `--bare`, porque ese modo ignora el inicio de sesión y exige `ANTHROPIC_API_KEY`.
+- Se respeta `CLAUDE_CONFIG_DIR` para usar otra cuenta.
+
+**Codex** (como `CodexTextGeneration`)
+- Comando: `codex exec --ephemeral --skip-git-repo-check -s read-only --model <m> -c model_reasoning_effort="<e>" --output-schema <schema.json> --output-last-message <salida.json> --image <ruta>… -`, con el prompt por stdin.
+- Se apagan conectores, plugins, apps y hooks (`-c features.connectors=false`, `features.plugins=false`, `features.apps=false`, `features.hooks=false`).
+- También se apaga cada servidor MCP del usuario, que se obtienen con `codex mcp list --json`: un MCP podría actuar sobre el prompt.
+- Se respeta `CODEX_HOME` para usar otra cuenta.
+
+**OpenCode** (como `provider-opencode/textGeneration`)
+- Inkora arranca un servidor local administrado (`opencode serve` con contraseña generada) o usa uno externo si se configura su URL y contraseña. Habla con él por su API HTTP.
+- Cada petición:
+  - crea una sesión con permisos `*` → `deny` y `read` → `allow`; T3 Code deja `read` porque OpenCode Zen rechaza peticiones de modelos gratuitos sin herramientas;
+  - envía el texto y las imágenes como partes de archivo;
+  - borra la sesión al terminar y la aborta si se cancela.
+- El modelo se elige como `proveedor/modelo` (por ejemplo, un modelo de OpenCode Go).
+- Salida estructurada: no hay schema nativo, así que se pide JSON en el prompt, se valida y se reintenta una vez con el error.
+
+**Antigravity** (como `AntigravityTextGeneration`)
+- Comando: `agy acp`. Antigravity es el agente ACP oficial de Google, así que aquí se habla ACP por stdio con el crate `agent-client-protocol`.
+- Cada petición:
+  - abre una sesión en modo `default`;
+  - elige el modelo y el nivel de razonamiento entre las opciones que anuncia la sesión;
+  - envía el prompt precedido de «Usa solo la entrada de abajo. No uses herramientas, no leas ni escribas archivos, no ejecutes comandos ni hagas preguntas. Devuelve solo el JSON pedido.».
+- Al terminar se comprueba que el directorio de trabajo no tenga archivos nuevos. Si los tiene, la etapa falla.
+- Imágenes: van como bloques de imagen.
+- Salida estructurada: no hay schema nativo, así que se usa el mismo respaldo que en OpenCode.
+
+Reglas comunes:
+- **Directorio de trabajo**: cada ejecución corre en `work/ai/<etapa>/` dentro de la carpeta de la sesión. Solo contiene lo que esa etapa envía, y el resultado es siempre la respuesta del agente, nunca archivos que escriba.
+- **Iniciar sesión**:
+  - Ajustes detecta cada CLI en el `PATH` (o en una ruta elegida), muestra su versión y si hay sesión iniciada, y ofrece *Probar conexión*.
+  - *Iniciar sesión* abre una terminal con el comando propio del agente (`claude auth login`, `codex login`, `opencode auth login`, el inicio de sesión de `agy`), que usa el navegador.
+  - Si un CLI falta, se enlaza su instalador oficial. A diferencia de T3 Code, Inkora no lo instala él mismo en la fase 3.
+- **Modelo y esfuerzo**: se eligen en Ajustes por proveedor, y también por tarea (texto o visión).
+- **Cupos**:
+  - Si la suscripción se queda sin cupo, la etapa queda en pausa (no fallida) con la ventana agotada y la hora de reinicio, y se retoma sola a esa hora o a mano.
+  - Ajustes muestra los cupos restantes cuando el CLI los informa (`agy usage`; los límites de Claude y Codex; los de OpenCode Go).
+- **Tiempo máximo y concurrencia**: cada ejecución tiene tiempo máximo y se puede cancelar. Hay un solo turno a la vez por proveedor, dentro de la misma cola en segundo plano que la transcripción.
+- **Privacidad**: estos proveedores cuentan como nube a efectos de confirmación, registro de envíos y modo solo local.
+- **Versiones**:
+  - Las opciones de estos CLIs cambian a menudo. Inkora guarda la versión probada de cada uno, avisa si la instalada es más antigua que la mínima o más nueva que la probada, y tiene pruebas con salidas grabadas de cada CLI.
+  - Antes de tocar un adaptador, revisar cómo lo hace T3 Code en ese momento (`apps/server/src/textGeneration/`, `packages/provider-opencode/src/server/textGeneration.ts`).
+- **Más adelante**:
+  - el chat de la fase 5 usará el camino interactivo de cada proveedor (sesión o hilo persistente);
+  - otros agentes del registro ACP se podrán añadir con un comando local, como en T3 Code.
 
 ## 7. Grabación con libobs
 
@@ -312,7 +363,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 ### Fase 3 — Entender lo mostrado
 
 - `inkora-ai` con adaptador OpenAI-compatible (Ollama o LM Studio y un proveedor en la nube) y luego Anthropic.
-- **Adaptador ACP** para usar Claude Code, Codex o Gemini CLI con la suscripción del usuario, sin API key ni pago por tokens (detalle en la sección 6). Incluye en Ajustes la detección de agentes instalados, el comando personalizado y *Probar conexión*.
+- **Agentes con suscripción, igual que T3 Code**: Claude Code, Codex, OpenCode (OpenCode Go) y Antigravity, sin API key ni pago por tokens (detalle en la sección 6). Ajustes muestra los CLIs instalados, su versión y sesión, modelo y esfuerzo, cupos, *Iniciar sesión* y *Probar conexión*.
 - Las etapas de IA corren en la misma cola en segundo plano que la transcripción: se pueden dejar corriendo con la app minimizada, y un límite de cupo de la suscripción las pausa en vez de hacerlas fallar.
 - Capítulos, detección de momentos, selección de fotogramas, OCR, análisis visual.
 - Resumen y guía paso a paso con capturas y enlaces a `t_ms`.
@@ -323,7 +374,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 1. El locutor dice "hacemos esto" mientras cambia una opción en pantalla. La guía nombra la opción correcta, muestra la captura con el elemento resaltado y enlaza al instante.
 2. Un video recorre con scroll un documento Word de 3 páginas con títulos, viñetas y una tabla. Con las instrucciones del ejemplo de la sección 1, Inkora reconstruye el documento con al menos un 98 % de caracteres correctos, la misma estructura, sin párrafos inventados y con los huecos marcados.
-3. Sin ninguna API key configurada, el caso 1 sale igual con Claude Code (suscripción) por ACP, y también con un modelo local por el adaptador OpenAI-compatible.
+3. Sin ninguna API key configurada, el caso 1 sale igual con cada uno de los cuatro agentes con suscripción (Claude Code, Codex, OpenCode Go y Antigravity) y con un modelo local por el adaptador OpenAI-compatible. Ninguno deja archivos en el directorio de trabajo ni entradas en el historial del agente.
 
 ### Fase 4 — Grabar dentro de Inkora
 
@@ -339,8 +390,9 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 - Chat sobre la sesión con citas clicables.
 - Demo guiada con hotspots y exportación a HTML autocontenido.
-- Chat también por ACP, reutilizando una sesión del agente por conversación.
-- Adaptador CLI headless (respaldo para agentes sin ACP). Adaptador Gemini por API.
+- Chat también con los agentes de suscripción, por el camino interactivo de cada uno, como en T3 Code (Claude Agent SDK o CLI en stream-json, `codex app-server`, sesión persistente de OpenCode, sesión ACP de `agy`).
+- Otros agentes del registro ACP con un comando local.
+- Adaptador Gemini por API.
 - Asignación de proveedor por tarea, modo solo local y registro de envíos.
 - Plantillas de instrucciones: guardar, editar y elegir al grabar o importar. Varias salidas personalizadas por sesión.
 
@@ -371,10 +423,10 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 | Empaquetar libobs | Grabación en fase 4, después de que importar ya funcione. Prueba en máquina limpia como criterio de salida. |
 | Whisper lento en gama media | Modelo por defecto según la medición S3, GPU opcional, transcripción en segundo plano y por pista de micrófono. |
 | Modelos visuales locales imprecisos | OCR como apoyo, confianza visible por paso, posibilidad de usar un proveedor en la nube solo para visión. |
-| Agentes ACP con soporte desigual de imágenes | Detección de capacidades y respaldo con archivos en un directorio de trabajo. |
-| Agentes ACP que cambian de paquete, versión o protocolo | Comandos predefinidos editables, comando personalizado, versión del crate `agent-client-protocol` fijada y *Probar conexión* en Ajustes. |
+| Modelos de un agente que no aceptan imágenes | Se repite sin imágenes y se recuerda el modelo como solo texto; la visión se asigna a otro proveedor. |
+| Los CLIs de los agentes cambian sus opciones o protocolo | Versión mínima y probada por CLI con aviso, crate `agent-client-protocol` fijado, *Probar conexión*, pruebas con salidas grabadas y revisión de cómo lo resuelve T3 Code en ese momento. |
 | Cupo de la suscripción agotado a mitad de un análisis | La etapa queda en pausa con el mensaje del agente y se reanuda después; lo ya generado se conserva. |
-| Un agente intenta leer, escribir o ejecutar fuera de lo pedido | Directorio de trabajo aislado por etapa, sin capacidades de terminal ni escritura, y rechazo de todos los permisos. |
+| Un agente intenta leer, escribir o ejecutar fuera de lo pedido | Directorio de trabajo aislado por etapa; sin herramientas (Claude), sandbox de solo lectura y sin MCP (Codex), permisos denegados salvo lectura (OpenCode), y comprobación de archivos escritos (Antigravity). |
 | El modelo parafrasea, resume o inventa en modo literal | OCR como fuente de verdad, VLM solo para estructura y correcciones evidentes, verificación final contra el OCR, huecos marcados y fotograma fuente por párrafo. |
 | Texto ilegible por resolución, compresión o scroll rápido | Mejor fotograma por posición, recorte a resolución completa, aviso al usuario con los instantes problemáticos. Recomendar en la grabación una resolución y un zoom mínimos cuando las instrucciones piden texto literal. |
 | Instrucciones ambiguas o contradictorias | El plan interpretado se muestra antes de procesar; el usuario lo corrige. Las reglas del sistema (formato, citas, no inventar) prevalecen sobre las instrucciones. |
@@ -385,7 +437,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 
 1. **Licencia.** libobs es GPL v2 o posterior y GPUI es Apache 2.0. Ambas son compatibles bajo **GPL-3.0-or-later**, que es la recomendación si Inkora se distribuye con libobs enlazado. Si se quiere código cerrado, la grabación tendría que hacerse sin libobs (por ejemplo, Windows Graphics Capture + WASAPI + Media Foundation directamente).
 2. **Hardware mínimo** (GPU, RAM) para fijar el modelo Whisper y el modelo local por defecto.
-3. **Primer proveedor en la nube** para la fase 3. Con ACP en la fase 3, la nube puede ir por suscripción; queda decidir qué API por tokens entra primero (OpenAI por el adaptador compatible o Anthropic) y qué agente ACP es el predeterminado (propuesta: Claude Code).
+3. **Primer proveedor en la nube** para la fase 3. Con los agentes con suscripción en la fase 3, la nube puede ir sin API key; queda decidir qué API por tokens entra primero (OpenAI por el adaptador compatible o Anthropic) y qué agente con suscripción es el predeterminado (propuesta: el que esté instalado y con sesión iniciada; si hay varios, Claude Code).
 4. **Idiomas**: español como principal; confirmar si los resultados deben poder generarse en otro idioma que el del video.
 5. **Importar: copiar o referenciar** el archivo original por defecto. Fase 1: se **referencia** siempre, con tamaño y huella (SHA-256 del tamaño + primer y último MiB). Falta decidir si se ofrece copiar.
 6. **Exportar DOCX**: generarlo en Rust (por ejemplo `docx-rs`) o convertir el Markdown con Pandoc empaquetado.
