@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod fingerprint;
+pub mod frames;
 pub mod locate;
 pub mod mpv;
 pub mod player;

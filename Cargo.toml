@@ -7,6 +7,7 @@ members = [
     "crates/inkora-transcribe",
     "crates/inkora-pipeline",
     "crates/inkora-ai",
+    "crates/inkora-vision",
     "crates/inkora-app",
     "spikes/s1-player",
     "spikes/s2-capture",
@@ -22,6 +23,7 @@ default-members = [
     "crates/inkora-transcribe",
     "crates/inkora-pipeline",
     "crates/inkora-ai",
+    "crates/inkora-vision",
     "crates/inkora-app",
 ]
 
@@ -38,6 +40,7 @@ inkora-media = { path = "crates/inkora-media" }
 inkora-transcribe = { path = "crates/inkora-transcribe" }
 inkora-pipeline = { path = "crates/inkora-pipeline" }
 inkora-ai = { path = "crates/inkora-ai" }
+inkora-vision = { path = "crates/inkora-vision" }
 
 # UI. gpui-kit pins a matching GPUI snapshot (gpui-pre) so GPUI and
 # gpui-component always agree. Move to zed-industries/gpui once it ships.

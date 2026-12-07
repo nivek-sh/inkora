@@ -3967,6 +3967,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkora-vision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "inkora-core",
+ "inkora-media",
+ "serde",
+ "tempfile",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

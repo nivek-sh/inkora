@@ -1,0 +1,32 @@
+[package]
+name = "inkora-vision"
+description = "Inkora vision: visual changes, perceptual hashes, sharpness, frame selection and Windows OCR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inkora-core.workspace = true
+inkora-media.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
