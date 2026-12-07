@@ -375,7 +375,7 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 2. Un video recorre con scroll un documento Word de 3 páginas con títulos, viñetas y una tabla. Con las instrucciones del ejemplo de la sección 1, Inkora reconstruye el documento con al menos un 98 % de caracteres correctos, la misma estructura, sin párrafos inventados y con los huecos marcados.
 3. Sin ninguna API key configurada, el caso 1 sale igual con cada uno de los cuatro agentes con suscripción (Claude Code, Codex, OpenCode Go y Antigravity) y con un modelo local por el adaptador OpenAI-compatible. Ninguno deja archivos en el directorio de trabajo ni entradas en el historial del agente.
 
-**Estado (2026-12-07):** casi completa. Hecho:
+**Estado (2026-12-07):** completada, salvo el modelo local, que queda como **experimental**. El adaptador OpenAI-compatible y el modo solo local siguen en la app, marcados así en Ajustes, pero no se han probado con un análisis completo. Hecho:
 
 - **Proveedores (`inkora-ai`):** los cuatro agentes con suscripción, OpenAI-compatible y Anthropic.
   - Los `.cmd` de npm se ejecutan directamente (`node script.js` o el `.exe`), sin `cmd.exe`, que fallaba con un `PATH` largo y alteraba los argumentos.
@@ -402,12 +402,12 @@ Criterios de salida:
 
    En la app, la guía se ve con la captura marcada y el tiempo salta en el video.
 2. Comprobado con un documento sintético de 3 páginas desplazado con scroll (`scripts/fixtures/documento-desplazado.mjs`): 99,96 % de caracteres correctos, 29 de 29 párrafos y huecos marcados cuando el paso es demasiado grande.
-3. Cumplido para los cuatro agentes, sin API key.
+3. Cumplido para los cuatro agentes, sin API key. La parte del modelo local se aplaza (ver «Pendiente»).
 
-Pendiente:
+Pendiente (no bloquea la fase 4):
 
 - **Criterio 2 con un video real:** grabar un documento de Word real con una tabla. El documento sintético no tiene tablas.
-- **Criterio 3 con un modelo local:** probarlo por el adaptador OpenAI-compatible. Falta Ollama o LM Studio en el equipo de desarrollo.
+- **Modelo local (experimental):** probar el caso 1 por el adaptador OpenAI-compatible con Ollama o LM Studio, que no están instalados en el equipo de desarrollo. Hasta entonces, el adaptador y el modo solo local se marcan como experimentales.
 - **Cupos en Ajustes:** mostrar los cupos restantes.
 - **Historial de los agentes:** comprobar a mano que no quedan entradas. Por diseño no deberían: `--no-session-persistence`, `--ephemeral`, la sesión de OpenCode se borra y se comprueba el directorio de Antigravity.
 - **Enlaces `inkora://`:** registrar el protocolo en Windows para que abran la app.

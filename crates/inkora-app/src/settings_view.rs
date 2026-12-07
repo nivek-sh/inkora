@@ -481,6 +481,18 @@ impl SettingsView {
                                 .child(format!("{} · {status}", config.kind.plan_hint())),
                         ),
                 )
+                .when(config.kind == ProviderKind::OpenAiCompatible, |el| {
+                    el.child(
+                        div()
+                            .px_2()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(muted)
+                            .border_1()
+                            .border_color(muted)
+                            .child("Experimental"),
+                    )
+                })
                 .children(roles.into_iter().map(|r| {
                     div()
                         .px_2()
@@ -652,6 +664,10 @@ impl SettingsView {
             }
 
             if kind == ProviderKind::OpenAiCompatible {
+                body = body.child(div().text_xs().text_color(muted).child(
+                    "Experimental: los modelos locales (Ollama, LM Studio…) y este adaptador \
+                     todavía no se han probado con un análisis completo.",
+                ));
                 let id = id.clone();
                 body = body.child(
                     Checkbox::new("vision")
@@ -820,7 +836,7 @@ impl Render for SettingsView {
                             )
                             .child(
                                 Checkbox::new("local-only")
-                                    .label("Solo modelos locales: nada sale de este equipo")
+                                    .label("Solo local (experimental): nada sale del equipo")
                                     .checked(self.settings.local_only)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.settings.local_only = *checked;

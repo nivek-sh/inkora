@@ -2,7 +2,7 @@
 
 Aplicación de escritorio que convierte una grabación de pantalla en material de estudio: graba (o importa) un video, deja notas ancladas al instante, transcribe localmente con Whisper y usa IA para encontrar lo que se *muestra* pero no se *dice*, generando resumen, guía paso a paso y demo guiada.
 
-> Estado: **fase 3 casi completa** (análisis con IA). Lo que falta está en el [plan de implementación](docs/plan-de-implementacion.md); las decisiones, en [`docs/adr/`](docs/adr/).
+> Estado: **fase 3 completada** (análisis con IA; los modelos locales son experimentales). Lo pendiente está en el [plan de implementación](docs/plan-de-implementacion.md); las decisiones, en [`docs/adr/`](docs/adr/).
 
 ## Qué hace hoy
 
@@ -19,7 +19,7 @@ Aplicación de escritorio que convierte una grabación de pantalla en material d
   - resumen y guía paso a paso con capturas y tiempos que saltan en el video;
   - salidas que pidan tus instrucciones, incluido el texto literal de un documento recorrido con scroll.
   - Antes de seguir tus instrucciones te muestra cómo las entendió para que lo confirmes.
-- La IA puede ser tu suscripción sin API key (Claude Code, Codex, OpenCode u Antigravity, con el programa instalado y la sesión iniciada), una API (Anthropic u otra compatible con OpenAI) o un modelo local. Se configura en *Ajustes de IA*. Si se acaba el cupo, el análisis se pausa y sigue solo cuando se renueva.
+- La IA puede ser tu suscripción sin API key (Claude Code, Codex, OpenCode u Antigravity, con el programa instalado y la sesión iniciada), una API (Anthropic u otra compatible con OpenAI) o, de forma experimental, un modelo local. Se configura en *Ajustes de IA*. Si se acaba el cupo, el análisis se pausa y sigue solo cuando se renueva.
 - Exportar cada resultado a Markdown, HTML autocontenido o Word.
 
 ## Estructura
