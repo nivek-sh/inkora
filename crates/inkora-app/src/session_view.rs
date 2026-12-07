@@ -1021,7 +1021,7 @@ impl SessionView {
     fn ai_badge(&self, cx: &App) -> Option<(String, Tone)> {
         match self.jobs.read(cx).analysis(self.session.id)? {
             JobState::Paused { .. } => Some(("en pausa".into(), Tone::Neutral)),
-            JobState::Waiting(_) => Some(("te espera".into(), Tone::Warning)),
+            JobState::Waiting(_) => Some(("pendiente de ti".into(), Tone::Warning)),
             JobState::Failed(_) => Some(("error".into(), Tone::Danger)),
             other => badge(other).map(|b| (b, Tone::Accent)),
         }

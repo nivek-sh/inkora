@@ -75,7 +75,7 @@ pub fn list_badge(transcript: Option<&JobState>, analysis: Option<&JobState>) ->
         JobState::Running { fraction, .. } => Some(format!("Analizando {:.0} %", fraction * 100.0)),
         JobState::Failed(_) => Some("Error en el análisis".into()),
         JobState::Paused { .. } => Some("Análisis en pausa".into()),
-        JobState::Waiting(_) => Some("El análisis te espera".into()),
+        JobState::Waiting(_) => Some("Análisis: pendiente de ti".into()),
         _ => None,
     })
 }

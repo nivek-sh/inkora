@@ -464,7 +464,7 @@ impl AiPanel {
                 )
                 .into_any_element(),
             Some(JobState::Waiting(_)) if self.plan.as_ref().is_some_and(|p| !p.confirmed) => {
-                self.render_plan(cx)
+                div().into_any_element()
             }
             Some(JobState::Waiting(reason)) => v_flex()
                 .gap_2()
@@ -588,7 +588,7 @@ impl AiPanel {
         }
     }
 
-    fn render_plan(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_plan(&self) -> AnyElement {
         let Some(plan) = &self.plan else {
             return div().into_any_element();
         };
@@ -636,7 +636,7 @@ impl AiPanel {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Así entendí tus instrucciones"),
                     )
-                    .child(ui::tag("Te espera", Tone::Warning)),
+                    .child(ui::tag("Por confirmar", Tone::Warning)),
             )
             .child(div().text_sm().child(plan.understanding.clone()))
             .when(!plan.focus.is_empty(), |el| {
@@ -653,8 +653,35 @@ impl AiPanel {
             .when(!plan.questions.is_empty(), |el| {
                 el.child(heading("Dudas")).child(bullets(&plan.questions))
             })
+            .into_any_element()
+    }
+
+    /// The analysis stops until the plan is confirmed: what to do, always
+    /// in sight under the plan.
+    fn render_plan_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(ui::line())
+            .bg(ui::accent_soft())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(ui::icon(IconName::Info, ui::accent()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Revisa el plan y confírmalo para seguir"),
+                    ),
+            )
             .child(ui::help(
-                "Si algo no es así, corrige tus instrucciones arriba y guárdalas: rehago el plan.",
+                "Si algo no es así, corrige tus instrucciones arriba y pulsa «Guardar»: la IA rehace el plan.",
             ))
             .child(
                 h_flex()
@@ -663,15 +690,22 @@ impl AiPanel {
                     .child(Self::button("ai-stop", "Detener", false, cx, |this, cx| {
                         this.stop(cx)
                     }))
-                    .child(Self::button(
-                        "ai-confirm",
-                        "Confirmar y seguir",
-                        true,
-                        cx,
-                        |this, cx| this.confirm(cx),
-                    )),
+                    .child(
+                        Self::button("ai-confirm", "Confirmar y seguir", true, cx, |this, cx| {
+                            this.confirm(cx)
+                        })
+                        .icon(IconName::Check),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// The plan waits for the user's confirmation.
+    fn plan_pending(&self, cx: &gpui_kit::App) -> bool {
+        matches!(
+            self.jobs.read(cx).analysis(self.session),
+            Some(JobState::Waiting(_))
+        ) && self.plan.as_ref().is_some_and(|p| !p.confirmed)
     }
 
     fn render_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -864,6 +898,25 @@ impl AiPanel {
 
 impl Render for AiPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A long plan scrolls; its buttons stay at the bottom.
+        if self.plan_pending(cx) {
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .child(
+                    v_flex()
+                        .id("ai-plan")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .children(self.error.clone().map(|e| ui::callout(Tone::Danger, e)))
+                        .child(self.render_plan()),
+                )
+                .child(self.render_plan_bar(cx));
+        }
         let status = self.render_status(cx);
         let selector = self.has_outputs().then(|| self.render_selector(cx));
         let body = self
