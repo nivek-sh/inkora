@@ -243,9 +243,22 @@ pub fn markdown(
 ) -> (String, Vec<(PathBuf, String)>) {
     let mut md = format!("# {}\n\n", doc.title);
     let mut images = Vec::new();
-    let time = |t: Option<MediaTime>| {
-        t.map(|t| format!(" ([{t}]({}))", ctx.link(t)))
-            .unwrap_or_default()
+    // Times as reference links, defined at the end: the text stays clean
+    // even read as plain text.
+    let mut refs: Vec<(u64, String)> = Vec::new();
+    let mut time = |t: Option<MediaTime>| {
+        t.map(|t| {
+            let ms = t.as_millis();
+            let n = match refs.iter().position(|(m, _)| *m == ms) {
+                Some(n) => n,
+                None => {
+                    refs.push((ms, ctx.link(t)));
+                    refs.len() - 1
+                }
+            };
+            format!(" ([{t}][t{}])", n + 1)
+        })
+        .unwrap_or_default()
     };
     for block in &doc.blocks {
         match block {
@@ -296,6 +309,19 @@ pub fn markdown(
                 }
                 md.push('\n');
             }
+            Block::Code { language, text } => {
+                let fence = if text.contains("```") { "````" } else { "```" };
+                let _ = writeln!(
+                    md,
+                    "{fence}{}\n{text}\n{fence}\n",
+                    language.as_deref().unwrap_or("")
+                );
+            }
+        }
+    }
+    if !refs.is_empty() {
+        for (n, (_, link)) in refs.iter().enumerate() {
+            let _ = writeln!(md, "[t{}]: {link}", n + 1);
         }
     }
     (md, images)
@@ -334,7 +360,10 @@ main { max-width: 860px; margin: 0 auto; padding: 32px 16px 64px; }
 h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 24px; }
 h2 { font-size: 1.35rem; margin: 32px 0 8px; }
 h3, h4 { font-size: 1.1rem; margin: 24px 0 8px; }
-a.t { color: var(--accent); font-size: .85em; text-decoration: none; font-variant-numeric: tabular-nums; margin-left: .4em; white-space: nowrap; }
+a.t { color: var(--muted); font-size: .75rem; font-weight: 400; text-decoration: none; font-variant-numeric: tabular-nums; margin-left: .6em; white-space: nowrap; vertical-align: middle; }
+a.t:hover { color: var(--accent); text-decoration: underline; }
+pre { background: color-mix(in srgb, var(--fg) 6%, transparent); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; margin: 16px 0; }
+pre code { background: none; padding: 0; font-size: .88em; line-height: 1.5; white-space: pre; }
 figure { margin: 16px 0 24px; }
 figure img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; }
 figcaption { color: var(--muted); font-size: .9em; margin-top: 6px; }
@@ -415,6 +444,13 @@ pub fn html(doc: &Document, ctx: &ExportContext) -> String {
                     let _ = writeln!(body, "<p>{}</p>", time(*t));
                 }
             }
+            Block::Code { language, text } => {
+                let class = language
+                    .as_deref()
+                    .map(|l| format!(r#" class="language-{}""#, escape(l)))
+                    .unwrap_or_default();
+                let _ = writeln!(body, "<pre><code{class}>{}</code></pre>", escape(text));
+            }
         }
     }
     format!(
@@ -461,14 +497,18 @@ fn docx_time(
     ctx: &ExportContext,
 ) -> docx_rs::Paragraph {
     match t {
-        Some(t) => p.add_run(docx_rs::Run::new().add_text("  ")).add_hyperlink(
-            docx_rs::Hyperlink::new(ctx.link(t), docx_rs::HyperlinkType::External).add_run(
-                docx_rs::Run::new()
-                    .add_text(t.to_string())
-                    .color("0B5CAD")
-                    .size(18),
+        // Small and grey: a detail next to the text, not part of it.
+        Some(t) => p
+            .add_run(docx_rs::Run::new().add_text("   "))
+            .add_hyperlink(
+                docx_rs::Hyperlink::new(ctx.link(t), docx_rs::HyperlinkType::External).add_run(
+                    docx_rs::Run::new()
+                        .add_text(t.to_string())
+                        .color("8E8E93")
+                        .size(16)
+                        .disable_bold(),
+                ),
             ),
-        ),
         None => p,
     }
 }
@@ -589,6 +629,25 @@ pub fn docx(doc: &Document, ctx: &ExportContext) -> Result<Vec<u8>> {
                     d = d.add_paragraph(docx_time(Paragraph::new(), *t, ctx));
                 }
             }
+            Block::Code { text, .. } => {
+                // One paragraph per line, so the lines and spaces stay.
+                for line in text.lines() {
+                    let run = Run::new()
+                        .add_text(if line.is_empty() { " " } else { line })
+                        .fonts(
+                            docx_rs::RunFonts::new()
+                                .ascii("Consolas")
+                                .hi_ansi("Consolas"),
+                        )
+                        .size(18)
+                        .shading(docx_rs::Shading::new().fill("F2F2F4"));
+                    d = d.add_paragraph(
+                        Paragraph::new()
+                            .line_spacing(docx_rs::LineSpacing::new().before(0).after(0))
+                            .add_run(run),
+                    );
+                }
+            }
         }
     }
     let mut buf = std::io::Cursor::new(Vec::new());
@@ -654,9 +713,8 @@ mod tests {
         let md_path = dir.path().join("guia.md");
         export_markdown(&doc, &ctx, &md_path).unwrap();
         let md = std::fs::read_to_string(&md_path).unwrap();
-        assert!(md.contains(
-            "## 1. Cambiar la frecuencia de copia ([00:07](inkora://sesion/abc?t=7400))"
-        ));
+        assert!(md.contains("## 1. Cambiar la frecuencia de copia ([00:07][t1])"));
+        assert!(md.contains("[t1]: inkora://sesion/abc?t=7400"));
         assert!(md.contains("![Frecuencia de copia: Cada hora](guia_capturas/10200-marcado.jpg)"));
         assert!(dir.path().join("guia_capturas/10200-marcado.jpg").is_file());
 
@@ -668,5 +726,30 @@ mod tests {
         let bytes = docx(&doc, &ctx).unwrap();
         assert!(bytes.starts_with(b"PK"));
         assert!(bytes.len() > 1000);
+    }
+
+    #[test]
+    fn code_keeps_its_lines_in_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ExportContext {
+            session_id: "abc",
+            session_dir: dir.path(),
+        };
+        let doc = Document {
+            title: "Página".into(),
+            blocks: vec![Block::Code {
+                language: Some("html".into()),
+                text: "<ul>\n  <li>a & b</li>\n</ul>".into(),
+            }],
+        };
+        let (md, _) = markdown(&doc, &ctx, "x");
+        assert!(md.contains("```html\n<ul>\n  <li>a & b</li>\n</ul>\n```"));
+        let html = html(&doc, &ctx);
+        assert!(html.contains(
+            r#"<pre><code class="language-html">&lt;ul&gt;
+  &lt;li&gt;a &amp; b&lt;/li&gt;
+&lt;/ul&gt;</code></pre>"#
+        ));
+        assert!(docx(&doc, &ctx).unwrap().starts_with(b"PK"));
     }
 }

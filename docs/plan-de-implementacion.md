@@ -384,12 +384,13 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
   - Un límite de cupo pausa la etapa hasta la hora de reinicio. Si falta el proveedor o la sesión, queda esperando al usuario.
   - Pasos, reanudables: cambios en pantalla (fracción de píxeles sobre miniaturas de 128×72), plan de las instrucciones con confirmación, capítulos y momentos, una captura antes y otra después de cada momento con OCR de Windows y el elemento marcado en rojo, resumen, guía y salidas personalizadas o literales.
   - Las salidas literales (un documento mostrado en pantalla) se copian en cuatro etapas, guardadas tras cada paso:
-    1. *Capturas:* OCR de un fotograma por segundo mientras la pantalla cambia. Una llamada con imágenes ubica el documento en pantalla, sin navegador, reglas ni videollamada. De los fotogramas con líneas nuevas allí, se apartan los que muestran otra ventana u otro documento (por grupos de 12, en miniatura). El resto se recorta al documento.
-    2. *Lectura:* un modelo con visión copia los recortes en tandas de 4 y añade solo lo que falta, en Markdown (títulos, listas, tablas y figuras recortadas como imágenes). El OCR va como pista de cifras y códigos.
-    3. *Revisión:* quita repeticiones y restos de la interfaz, corrige errores evidentes de lectura y apunta las dudas.
-    4. *Dudas:* cada duda se mira otra vez en las capturas de donde salió; lo que no se lee queda con `[?]`.
+    1. *Capturas:* extracción y OCR en paralelo de un fotograma por segundo mientras la pantalla cambia. Una llamada con imágenes ubica el documento en pantalla, sin navegador, reglas ni videollamada. De los fotogramas con líneas nuevas allí se deja uno por pantalla (si casi todo lo nuevo sigue en el siguiente, se salta). Los que muestran otra ventana u otro documento se apartan por grupos de 12 en miniatura, cuatro grupos a la vez. El resto se recorta al documento.
+    2. *Lectura en ramas:* las capturas se reparten en hasta cuatro tramos seguidos, cortados donde hay más tiempo sin cambios, y cada tramo lo copia un modelo con visión a la vez que los demás, en tandas de 4 y en Markdown (títulos, listas, tablas, código y figuras recortadas como imágenes). Cada tanda recibe solo la parte de su copia que le toca (los títulos, lo que coincide con su OCR y el final), no todo. El OCR va como pista de cifras y códigos.
+    3. *Unión y revisión:* un modelo con todas las ramas a la vista las une en el orden del documento original, deja una versión de cada bloque, quita repeticiones y restos de la interfaz, corrige errores evidentes de lectura y apunta las dudas. Si todo no cabe en una llamada, se revisa por partes en el orden de las ramas.
+    4. *Dudas:* cada duda se mira otra vez en las capturas de donde salió, varias llamadas a la vez; lo que no se lee queda con `[?]`.
 
-    Las tareas *Leer documentos de la pantalla* y *Revisar documentos copiados* tienen su propio modelo en *Qué modelo hace qué*. *Rehacer este* en el selector de salidas repite solo ese resultado.
+    En *Qué modelo hace qué*, *Leer documentos de la pantalla* hace la lectura, *Comprobaciones rápidas en la pantalla* hace las preguntas cortas con imágenes (dónde está, qué capturas sirven y las dudas; basta un modelo rápido) y *Revisar documentos copiados* la unión. *Rehacer este* en el selector de salidas repite solo ese resultado, aunque los prompts hayan cambiado desde el análisis.
+  - Formato de las salidas: los tiempos van discretos, por defecto solo en los títulos (*Ajustes → Privacidad, pantalla y documentos → Tiempos en los documentos*: en los títulos, en cada punto o ninguno). Los prompts llevan una guía de estilo (lo importante primero, párrafos cortos, listas y tablas cuando toca, nada de tiempos dentro del texto) y, al mostrar o exportar, un repaso local convierte en código, tabla o lista lo que llegó como texto y une listas partidas.
   - Las plantillas están en `crates/inkora-pipeline/prompts/`.
 - **Exportación (`inkora-export`):** Markdown con carpeta de capturas, HTML autocontenido (tema claro y oscuro) y DOCX, con enlaces `inkora://sesion/<id>?t=<ms>` a cada instante.
 - **App:**
@@ -414,6 +415,8 @@ Criterios de salida:
    - 238 fotogramas con texto nuevo, de los que 122 eran del Word: en blanco y, al principio, una copia rellenada.
    - Los artículos 7 a 46 salen en orden, con 48 títulos, las respuestas y las 10 figuras de la copia rellenada, una tabla y huecos marcados donde no se mostró.
    - 61 llamadas a Claude Code (Opus 5.5), en unos 15 minutos.
+   - Con las ramas en paralelo, el mismo documento sale en 8 minutos en vez de 15: capturas 118 s (antes 233), filtro 29 s (antes 98), lectura 136 s (antes 491, con la mitad de texto por llamada), unión 187 s (Codex con un solo bloque de 144 000 caracteres) y dudas 6 s. Quedan 71 títulos en orden, sin párrafos repetidos y con la copia rellenada integrada.
+   - Para las comprobaciones rápidas, `examples/comparar_filtro.rs` compara modelos con las respuestas de una copia real. Con las 215 capturas de esa reunión, Sonnet 5.5 y Haiku 5.5 coinciden en todo con Opus (4,3 y 6,5 s por llamada). Los de OpenCode Go tardan de 10 a 23 s por llamada y dos de ellos apartan capturas del documento.
 3. Cumplido para los cuatro agentes, sin API key. La parte del modelo local se aplaza (ver «Pendiente»).
 
 Pendiente (no bloquea la fase 4):

@@ -421,7 +421,7 @@ pub fn describe_step(step: &Step) -> String {
                 CopyPhase::Read { done, total } => {
                     format!("«{title}» · copiando, tanda {} de {total}", done + 1)
                 }
-                CopyPhase::Review { .. } => format!("«{title}» · revisando la copia…"),
+                CopyPhase::Review { .. } => format!("«{title}» · uniendo y revisando la copia…"),
                 CopyPhase::Verify { done, total } => {
                     format!("«{title}» · comprobando dudas, {} de {total}", done + 1)
                 }

@@ -26,12 +26,15 @@ pub enum AiTask {
     Custom,
     /// Reading a document shown on screen, from its screenshots.
     ReadScreen,
+    /// Short questions about screenshots while copying a document: where
+    /// it is, which captures show it, what a doubtful word says.
+    ScreenChecks,
     /// Checking and cleaning a document copied from the screen.
     Review,
 }
 
 impl AiTask {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Plan,
         Self::Map,
         Self::Vision,
@@ -39,17 +42,18 @@ impl AiTask {
         Self::Guide,
         Self::Custom,
         Self::ReadScreen,
+        Self::ScreenChecks,
         Self::Review,
     ];
 
     /// Only used for documents copied from the screen.
     pub fn is_literal(self) -> bool {
-        matches!(self, Self::ReadScreen | Self::Review)
+        matches!(self, Self::ReadScreen | Self::ScreenChecks | Self::Review)
     }
 
     /// Sends screenshots to the model.
     pub fn sees_images(self) -> bool {
-        matches!(self, Self::Vision | Self::ReadScreen)
+        matches!(self, Self::Vision | Self::ReadScreen | Self::ScreenChecks)
     }
 
     pub fn label(self) -> &'static str {
@@ -61,6 +65,7 @@ impl AiTask {
             Self::Guide => "Guía paso a paso",
             Self::Custom => "Salidas personalizadas",
             Self::ReadScreen => "Leer documentos de la pantalla",
+            Self::ScreenChecks => "Comprobaciones rápidas en la pantalla",
             Self::Review => "Revisar documentos copiados",
         }
     }
@@ -82,14 +87,18 @@ impl AiTask {
             Self::Custom => "Una llamada por salida pedida en las instrucciones.",
             Self::ReadScreen => {
                 "Solo cuando las instrucciones piden copiar un documento que se ve en pantalla. \
-                 Ubica el documento y lo transcribe en tandas de capturas (unas 10 a 20 \
-                 llamadas en una hora de video): necesita un modelo que vea imágenes y lea bien \
-                 letra pequeña."
+                 Lo transcribe palabra por palabra en tandas de capturas, varias a la vez: \
+                 necesita un modelo que vea imágenes, lea bien letra pequeña y no invente."
+            }
+            Self::ScreenChecks => {
+                "Al copiar un documento: dónde está en la pantalla, qué capturas lo muestran y \
+                 qué dice una palabra dudosa. Preguntas sencillas sobre imágenes, muchas \
+                 llamadas cortas: basta un modelo rápido que vea imágenes."
             }
             Self::Review => {
-                "Lee el documento copiado entero: quita repeticiones y restos de la pantalla, \
-                 corrige errores de lectura evidentes y señala las dudas, que se vuelven a \
-                 mirar en las capturas. Una o dos llamadas: conviene un modelo potente."
+                "Une las partes copiadas a la vez y lee el documento entero: lo ordena, quita \
+                 repeticiones y restos de la pantalla, corrige errores de lectura evidentes y \
+                 señala las dudas. Una o dos llamadas: conviene un modelo potente."
             }
         }
     }
@@ -123,6 +132,9 @@ pub struct AiSettings {
     /// Language for the OCR (`es`, `en-US`…); `None`: the Windows languages.
     #[serde(default)]
     pub ocr_language: Option<String>,
+    /// Where documents show the instant each part comes from.
+    #[serde(default)]
+    pub times: inkora_core::TimeMarks,
 }
 
 impl Default for AiSettings {
@@ -138,6 +150,7 @@ impl Default for AiSettings {
             tasks: BTreeMap::new(),
             local_only: false,
             ocr_language: None,
+            times: inkora_core::TimeMarks::default(),
         }
     }
 }

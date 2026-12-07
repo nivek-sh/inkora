@@ -773,7 +773,8 @@ impl SettingsView {
             .when(self.settings.text.is_none(), |el| {
                 el.child(ui::callout(
                     Tone::Warning,
-                    "Todavía no hay un proveedor predeterminado: abre uno de los que dicen                      «Listo» y pulsa «Usar como predeterminado».",
+                    "Todavía no hay un proveedor predeterminado: abre uno de los que dicen \
+                     «Listo» y pulsa «Usar como predeterminado».",
                 ))
             })
             .child(v_flex().gap_2().children(cards))
@@ -797,11 +798,30 @@ impl SettingsView {
             ocr_item("Español", Some("es")),
             ocr_item("Inglés", Some("en-US")),
         ];
+        let times = self.settings.times;
+        let time_item = |label: &'static str, value: inkora_core::TimeMarks| {
+            ui::Segment::new(
+                label,
+                times == value,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.times = value;
+                    this.save(cx);
+                }),
+            )
+        };
+        let time_items = vec![
+            time_item("En los títulos", inkora_core::TimeMarks::Headings),
+            time_item("En cada punto", inkora_core::TimeMarks::Everywhere),
+            time_item("Ninguno", inkora_core::TimeMarks::None),
+        ];
         v_flex()
             .gap_4()
             .child(ui::section(
-                "Privacidad y lectura de pantalla",
-                Some("Qué sale del equipo y cómo se lee el texto de las capturas."),
+                "Privacidad, pantalla y documentos",
+                Some(
+                    "Qué sale del equipo, cómo se lee el texto de las capturas y cómo se ven \
+                     los documentos.",
+                ),
             ))
             .child(
                 ui::card().child(
@@ -839,6 +859,21 @@ impl SettingsView {
                             ),
                         ))
                         .child(ui::segmented("ocr", ocr_items)),
+                ),
+            )
+            .child(
+                ui::card().child(
+                    h_flex()
+                        .gap_4()
+                        .items_center()
+                        .child(ui::card_title(
+                            "Tiempos en los documentos",
+                            Some(
+                                "El momento de la grabación del que sale cada parte, como \
+                                 enlace pequeño que salta al video. En la app y al exportar.",
+                            ),
+                        ))
+                        .child(ui::segmented("times", time_items)),
                 ),
             )
             .into_any_element()

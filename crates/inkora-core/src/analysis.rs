@@ -207,6 +207,11 @@ pub enum Block {
         rows: Vec<Vec<String>>,
         t: Option<MediaTime>,
     },
+    /// Code or any text whose lines and spaces matter, shown as is.
+    Code {
+        language: Option<String>,
+        text: String,
+    },
 }
 
 /// An output shaped by the session instructions.
@@ -214,6 +219,143 @@ pub enum Block {
 pub struct Document {
     pub title: String,
     pub blocks: Vec<Block>,
+}
+
+/// Where documents show the instant of the recording each part comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeMarks {
+    /// Only on headings: one per section, as a detail.
+    #[default]
+    Headings,
+    /// On every heading, paragraph, item and figure that has one.
+    Everywhere,
+    None,
+}
+
+/// Rows of a Markdown table (`| a | b |` lines), without the separator
+/// row; empty when `text` is not one.
+pub fn markdown_table(text: &str) -> Vec<Vec<String>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() || !lines.iter().all(|l| l.starts_with('|')) {
+        return Vec::new();
+    }
+    lines
+        .into_iter()
+        .filter(|l| !l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')))
+        .map(|l| {
+            l.trim_start_matches('|')
+                .trim_end_matches('|')
+                .split('|')
+                .map(|c| c.trim().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+impl Document {
+    /// Fixes how older or sloppy outputs are put together: code written as
+    /// a paragraph with ``` becomes a code block, tables written as text
+    /// become tables, and empty blocks go.
+    pub fn tidy(mut self) -> Self {
+        let mut out: Vec<Block> = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.drain(..) {
+            match block {
+                Block::Paragraph { text, t } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix("```") {
+                        let (first, body) = rest.split_once('\n').unwrap_or((rest, ""));
+                        let body = body.trim_end();
+                        let body = body
+                            .strip_suffix("```")
+                            .unwrap_or(body)
+                            .trim_end_matches('\n');
+                        let language = first.trim();
+                        out.push(Block::Code {
+                            language: (!language.is_empty()).then(|| language.to_string()),
+                            text: body.to_string(),
+                        });
+                        continue;
+                    }
+                    let rows = markdown_table(trimmed);
+                    if rows.len() > 1 && trimmed.contains('\n') {
+                        out.push(Block::Table { rows, t });
+                        continue;
+                    }
+                    // Lines that all start with a dash are a list.
+                    let lines: Vec<&str> = trimmed.lines().map(str::trim).collect();
+                    let bullets: Vec<&str> = lines
+                        .iter()
+                        .filter_map(|l| l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")))
+                        .collect();
+                    if lines.len() > 1 && bullets.len() == lines.len() {
+                        let items = bullets
+                            .into_iter()
+                            .map(|b| TimedText {
+                                text: b.trim().to_string(),
+                                t: None,
+                            })
+                            .collect();
+                        out.push(Block::List {
+                            items,
+                            ordered: false,
+                        });
+                        continue;
+                    }
+                    out.push(Block::Paragraph { text, t });
+                }
+                Block::List { items, ordered } => {
+                    let items: Vec<TimedText> = items
+                        .into_iter()
+                        .filter(|i| !i.text.trim().is_empty())
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    match out.last_mut() {
+                        Some(Block::List {
+                            items: prev,
+                            ordered: o,
+                        }) if *o == ordered => prev.extend(items),
+                        _ => out.push(Block::List { items, ordered }),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        self.blocks = out;
+        self
+    }
+
+    /// The same document with the times `marks` leaves.
+    pub fn with_times(mut self, marks: TimeMarks) -> Self {
+        if marks == TimeMarks::Everywhere {
+            return self;
+        }
+        for block in &mut self.blocks {
+            match block {
+                Block::Heading { t, .. } => {
+                    if marks == TimeMarks::None {
+                        *t = None;
+                    }
+                }
+                Block::Paragraph { t, .. }
+                | Block::Image { t, .. }
+                | Block::Gap { t }
+                | Block::Table { t, .. } => *t = None,
+                Block::List { items, .. } => items.iter_mut().for_each(|i| i.t = None),
+                Block::Code { .. } => {}
+            }
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -279,4 +421,85 @@ pub struct BriefPlan {
     /// Doubts the user may want to clear before going on.
     pub questions: Vec<String>,
     pub confirmed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: u64) -> Option<MediaTime> {
+        Some(MediaTime::from_millis(s * 1000))
+    }
+
+    #[test]
+    fn times_stay_only_where_asked() {
+        let doc = Document {
+            title: "D".into(),
+            blocks: vec![
+                Block::Heading {
+                    level: 2,
+                    text: "A".into(),
+                    t: t(1),
+                },
+                Block::Paragraph {
+                    text: "p".into(),
+                    t: t(2),
+                },
+                Block::List {
+                    items: vec![TimedText {
+                        text: "i".into(),
+                        t: t(3),
+                    }],
+                    ordered: false,
+                },
+            ],
+        };
+        let h = doc.clone().with_times(TimeMarks::Headings);
+        assert!(matches!(&h.blocks[0], Block::Heading { t: Some(_), .. }));
+        assert!(matches!(&h.blocks[1], Block::Paragraph { t: None, .. }));
+        assert!(matches!(&h.blocks[2], Block::List { items, .. } if items[0].t.is_none()));
+        let none = doc.clone().with_times(TimeMarks::None);
+        assert!(matches!(&none.blocks[0], Block::Heading { t: None, .. }));
+        assert_eq!(doc.clone().with_times(TimeMarks::Everywhere), doc);
+    }
+
+    #[test]
+    fn tidy_turns_fenced_text_into_code_and_joins_lists() {
+        let item = |s: &str| TimedText {
+            text: s.into(),
+            t: None,
+        };
+        let doc = Document {
+            title: "D".into(),
+            blocks: vec![
+                Block::Paragraph {
+                    text: "```html\n<p>a</p>\n\n<p>b</p>\n```".into(),
+                    t: None,
+                },
+                Block::Paragraph {
+                    text: "| A | B |\n| --- | --- |\n| 1 | 2 |".into(),
+                    t: None,
+                },
+                Block::Paragraph {
+                    text: "  ".into(),
+                    t: None,
+                },
+                Block::List {
+                    items: vec![item("uno")],
+                    ordered: false,
+                },
+                Block::List {
+                    items: vec![item("dos"), item(" ")],
+                    ordered: false,
+                },
+            ],
+        }
+        .tidy();
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(
+            matches!(&doc.blocks[0], Block::Code { language: Some(l), text } if l == "html" && text == "<p>a</p>\n\n<p>b</p>")
+        );
+        assert!(matches!(&doc.blocks[1], Block::Table { rows, .. } if rows.len() == 2));
+        assert!(matches!(&doc.blocks[2], Block::List { items, .. } if items.len() == 2));
+    }
 }

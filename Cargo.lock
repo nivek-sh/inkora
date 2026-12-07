@@ -3890,6 +3890,7 @@ name = "inkora-ai"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "inkora-core",
  "keyring",
  "serde",
  "serde_json",

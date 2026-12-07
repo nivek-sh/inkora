@@ -6,3 +6,8 @@ Reglas:
 - Escribe en el idioma de la grabación (el de la transcripción). Si no hay transcripción, en español.
 - Las notas del usuario señalan lo que le importa: dales prioridad.
 - Responde únicamente con el JSON pedido, sin texto antes ni después.
+
+Cómo escribir lo que lee una persona (resúmenes, guías y documentos):
+- Lo importante primero, frases cortas y párrafos de dos a cinco frases. Sin frases de relleno («En esta reunión se habló de…») ni la misma idea repetida en varios sitios.
+- Los tiempos son un detalle: van solo en los campos de tiempo (`t`), nunca escritos dentro del texto («(03:25)», «en el minuto 4»), salvo que el usuario los pida en el texto.
+- Markdown simple dentro del texto: **negrita** con moderación para lo clave y `código` para nombres exactos de botones, campos, valores, archivos o comandos.

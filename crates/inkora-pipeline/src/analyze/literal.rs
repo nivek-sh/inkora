@@ -1,26 +1,32 @@
 //! Documents copied from the screen ("literal" outputs), in four stages,
 //! saved after each step so a pause goes on where it stopped:
 //!
-//! 1. Captures (local, plus one AI call): frames where the screen shows
-//!    text, read by the OCR; a vision model says where the document is on
-//!    screen (without the browser, rulers, call tiles or taskbar); of the
-//!    frames that show something new there, the ones with another window or
-//!    another document are set aside (AI, on small copies, by groups) and
-//!    the rest are cropped to it.
-//! 2. Reading: a vision model copies the document from the crops, in small
-//!    batches and in order, adding only what is not copied yet, as Markdown
+//! 1. Captures (local, plus short AI checks): frames where the screen shows
+//!    text, read by the OCR, several at a time; a vision model says where
+//!    the document is on screen (without the browser, rulers, call tiles or
+//!    taskbar). Of the frames that show something new there, the ones with
+//!    another window or document are set aside (on small copies, by groups,
+//!    several groups at a time) and the rest are cropped to it. While the
+//!    person scrolls, only the frame where the new lines are about to leave
+//!    is kept.
+//! 2. Reading, in branches: the captures are split into a few stretches of
+//!    the recording, and each stretch is copied at the same time as the
+//!    others, batch by batch, adding only what its copy lacks, as Markdown
 //!    (headings, lists, tables, figures). The OCR goes along as a hint for
 //!    exact figures and codes.
-//! 3. Review: a model reads the whole copy and removes repeats and interface
-//!    leftovers, fixes evident misreadings, puts blocks in order and lists
-//!    what is still doubtful.
+//! 3. Merge and review: a model reads every branch and returns the final
+//!    order, the repeats and interface leftovers to drop, evident
+//!    misreadings to fix and what is still doubtful. It answers with block
+//!    numbers, not the text again.
 //! 4. Doubts: each doubt is checked again on the captures it came from.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use inkora_ai::AiTask;
+use inkora_ai::{AiTask, Request};
 use inkora_core::{Block, Document, MediaTime, PlannedOutput, TimedText};
 use inkora_vision::image_ops;
 use serde::{Deserialize, Serialize};
@@ -37,7 +43,7 @@ const REVIEW: &str = include_str!("../../prompts/documento-revisar.md");
 const VERIFY: &str = include_str!("../../prompts/documento-verificar.md");
 
 /// Bump when the stages change in a way the prompts do not show.
-const LITERAL_VERSION: u32 = 2;
+const LITERAL_VERSION: u32 = 3;
 /// Captures per reading call.
 const BATCH: usize = 4;
 /// At most this many captures are read.
@@ -48,17 +54,29 @@ const SCREEN_BATCH: usize = 12;
 const SCREEN_WIDTH: u32 = 960;
 /// Frames shown to locate the document.
 const LOCATE_FRAMES: usize = 4;
-/// The copy so far is shown whole up to this size; beyond, each block is
-/// cut short (the numbering stays, so insertions still find their place).
-const DOC_CHARS: usize = 40_000;
-/// Copy reviewed per call.
+/// AI calls made at the same time (checks, branches, doubts).
+const PARALLEL: usize = 4;
+/// Frames extracted and read by the OCR at the same time.
+const LOCAL_WORKERS: usize = 4;
+/// A branch gets about this many captures, and there are at most
+/// `MAX_BRANCHES`.
+const BRANCH_CAPTURES: usize = 12;
+const MAX_BRANCHES: usize = 4;
+/// Up to this size a batch sees the whole copy of its branch; past it, the
+/// headings and only the blocks near what its captures show.
+const CONTEXT_CHARS: usize = 12_000;
+const CONTEXT_AROUND: usize = 3;
+const CONTEXT_TAIL: usize = 6;
+/// The branches are merged in one call up to this size; past it, the copy
+/// is reviewed by parts, in the order of the recording.
+const MERGE_CHARS: usize = 180_000;
 const REVIEW_CHARS: usize = 60_000;
 /// Calls to check doubts, and doubts per call.
 const MAX_DOUBT_CALLS: usize = 8;
 const DOUBTS_PER_CALL: usize = 8;
 /// OCR lines with fewer letters are noise for deciding what is new.
 const MIN_LINE_LETTERS: usize = 10;
-/// A capture is kept when it shows at least this many new lines.
+/// A frame counts when it shows at least this many new lines.
 const MIN_NEW_LINES: usize = 2;
 
 /// Identifies a literal output and everything that shapes it.
@@ -132,6 +150,32 @@ struct Doubt {
     question: String,
 }
 
+/// A stretch of the captures, copied on its own.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Branch {
+    /// Captures `from..to`.
+    from: usize,
+    to: usize,
+    batches_done: usize,
+    pieces: Vec<Piece>,
+    next_id: u32,
+    figures: usize,
+}
+
+impl Branch {
+    fn batches(&self) -> Vec<Vec<usize>> {
+        (self.from..self.to)
+            .collect::<Vec<_>>()
+            .chunks(BATCH)
+            .map(<[usize]>::to_vec)
+            .collect()
+    }
+
+    fn done(&self) -> bool {
+        self.batches_done >= self.batches().len()
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
     key: String,
@@ -145,11 +189,10 @@ struct State {
     /// Whether each candidate shows the document, as far as checked.
     shown: Vec<bool>,
     captures: Option<Vec<Capture>>,
-    batches_done: usize,
+    branches: Option<Vec<Branch>>,
+    merged: bool,
+    /// The copy after merging the branches.
     pieces: Vec<Piece>,
-    next_id: u32,
-    figures: usize,
-    reviewed: bool,
     doubts: Vec<Doubt>,
     verified: bool,
 }
@@ -210,7 +253,7 @@ struct FigureAnswer {
 struct ReviewAnswer {
     remove: Vec<i64>,
     replace: Vec<Replacement>,
-    order: Vec<i64>,
+    order: Vec<String>,
     doubts: Vec<DoubtAnswer>,
 }
 
@@ -314,7 +357,7 @@ fn review_schema() -> Value {
                 ("markdown", json!({"type": "string"})),
             ])),
         ),
-        ("order", array(json!({"type": "integer"}))),
+        ("order", array(json!({"type": "string"}))),
         (
             "doubts",
             array(object(&[
@@ -335,6 +378,37 @@ fn verify_schema() -> Value {
             ("text", json!({"type": "string"})),
         ])),
     )])
+}
+
+/// Runs `f` on every item, `workers` at a time; the results keep the order
+/// of the items. `f` also gets the item's position.
+fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|s| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let r = f(i, &items[i]);
+                    results.lock().unwrap()[i] = Some(r);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every item runs"))
+        .collect()
 }
 
 // ----- the stages ---------------------------------------------------------------
@@ -429,21 +503,25 @@ impl Run<'_> {
             let groups = candidates.len().div_ceil(SCREEN_BATCH);
             while state.shown.len() < candidates.len() {
                 let from = state.shown.len();
-                let g = from / SCREEN_BATCH;
                 progress(
                     CopyPhase::Screen {
-                        done: g,
+                        done: from / SCREEN_BATCH,
                         total: groups,
                     },
-                    0.26 + 0.04 * g as f32 / groups.max(1) as f32,
+                    0.26 + 0.04 * from as f32 / candidates.len() as f32,
                 );
-                let part: Vec<usize> = candidates
-                    [from..(from + SCREEN_BATCH).min(candidates.len())]
-                    .iter()
-                    .map(|&(f, _)| f)
+                // A few groups at a time; saved after each round.
+                let round: Vec<Vec<usize>> = candidates[from..]
+                    .chunks(SCREEN_BATCH)
+                    .take(PARALLEL)
+                    .map(|c| c.iter().map(|&(f, _)| f).collect())
                     .collect();
-                let shown = self.screen(out, &frames, &part, &state.description, &work)?;
-                state.shown.extend(shown);
+                let answers = par_map(&round, PARALLEL, |k, part| {
+                    self.screen(out, &frames, part, &state.description, &work, k)
+                });
+                for shown in answers {
+                    state.shown.extend(shown?);
+                }
                 save(&state)?;
             }
             let mut picked: Vec<(usize, usize)> = candidates
@@ -467,38 +545,28 @@ impl Run<'_> {
         }
         let captures = state.captures.clone().unwrap_or_default();
 
-        // 2. Reading, batch by batch.
-        let batches: Vec<Vec<usize>> = (0..captures.len())
-            .collect::<Vec<_>>()
-            .chunks(BATCH)
-            .map(<[usize]>::to_vec)
-            .collect();
-        let figures_dir = self.session_dir.join("documentos");
-        while state.batches_done < batches.len() {
-            let b = state.batches_done;
-            progress(
-                CopyPhase::Read {
-                    done: b,
-                    total: batches.len(),
-                },
-                0.3 + 0.45 * b as f32 / batches.len() as f32,
-            );
-            self.read_batch(
+        // 2. Reading, the branches at the same time.
+        if state.branches.is_none() {
+            state.branches = Some(split_branches(&captures));
+            save(&state)?;
+        }
+        if state.branches.iter().flatten().any(|b| !b.done()) {
+            let figures_dir = self.session_dir.join("documentos");
+            self.read_branches(
                 out,
                 &captures,
-                &batches[b],
                 &mut state,
                 &figures_dir,
                 index_in_plan,
+                &save,
+                &progress,
             )?;
-            state.batches_done += 1;
-            save(&state)?;
         }
 
-        // 3. Review.
-        if !state.reviewed {
-            self.review(out, range, &mut state, &progress)?;
-            state.reviewed = true;
+        // 3. Merge and review.
+        if !state.merged {
+            self.merge(out, range, &captures, &mut state, &progress)?;
+            state.merged = true;
             save(&state)?;
         }
 
@@ -510,7 +578,10 @@ impl Run<'_> {
         }
 
         let blocks = to_blocks(&state.pieces);
-        let _ = std::fs::remove_dir_all(&work);
+        // For trying changes on real data (see the `comparar_filtro` example).
+        if std::env::var_os("INKORA_KEEP_WORK").is_none() {
+            let _ = std::fs::remove_dir_all(&work);
+        }
         Ok(Document {
             title: out.title.clone(),
             blocks: if blocks.is_empty() {
@@ -524,12 +595,22 @@ impl Run<'_> {
         })
     }
 
+    /// A request whose files go in their own folder, so calls made at the
+    /// same time do not share one.
+    fn request_in(&self, step: &str, slot: usize, prompt: String) -> Result<Request> {
+        Ok(Request::new(
+            SYSTEM,
+            prompt,
+            &self.ai.work_dir(&format!("{step}-{slot}"))?,
+        ))
+    }
+
     fn read_frames(
         &self,
         index: &visual::VisualIndex,
         range: (MediaTime, MediaTime),
         work: &Path,
-        progress: &impl Fn(CopyPhase, f32),
+        progress: &(impl Fn(CopyPhase, f32) + Sync),
     ) -> Result<Vec<Frame>> {
         let instants = visual::reading_instants(index, range);
         let lang = self
@@ -539,30 +620,60 @@ impl Run<'_> {
             .or_else(|| Some("es".into()));
         let dir = work.join("fotogramas");
         std::fs::create_dir_all(&dir)?;
+        let path_of = |t: &MediaTime| dir.join(format!("{}.jpg", t.as_millis()));
+
+        // Extracted and fingerprinted a few at a time.
         let total = instants.len();
-        let mut frames = Vec::new();
-        let mut last_hash: Option<u64> = None;
-        for (i, t) in instants.iter().enumerate() {
-            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let done = AtomicUsize::new(0);
+        let hashes = par_map(&instants, LOCAL_WORKERS, |_, t| -> Result<u64> {
+            if self.cancel.load(Ordering::Relaxed) {
                 anyhow::bail!("cancelado");
             }
-            progress(
-                CopyPhase::Frames { done: i, total },
-                0.25 * i as f32 / total.max(1) as f32,
-            );
-            let path = dir.join(format!("{}.jpg", t.as_millis()));
+            let path = path_of(t);
             if !path.is_file() {
                 inkora_media::frames::extract_jpeg(&self.session.media.path, *t, &path, 1920)?;
             }
-            // Identical consecutive frames add nothing.
             let hash = image_ops::dhash(&path)?;
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if d.is_multiple_of(10) || d == total {
+                progress(
+                    CopyPhase::Frames { done: d - 1, total },
+                    0.15 * d as f32 / total.max(1) as f32,
+                );
+            }
+            Ok(hash)
+        });
+
+        // Identical consecutive frames add nothing.
+        let mut kept: Vec<MediaTime> = Vec::new();
+        let mut last_hash: Option<u64> = None;
+        for (t, hash) in instants.iter().zip(hashes) {
+            let hash = hash?;
             let same = last_hash.is_some_and(|h| image_ops::hamming(h, hash) <= 1);
             last_hash = Some(hash);
             if same {
-                let _ = std::fs::remove_file(&path);
-                continue;
+                let _ = std::fs::remove_file(path_of(t));
+            } else {
+                kept.push(*t);
             }
+        }
+
+        // The OCR, a few at a time.
+        let total = kept.len();
+        let done = AtomicUsize::new(0);
+        let read = par_map(&kept, LOCAL_WORKERS, |_, t| -> Result<Option<Frame>> {
+            if self.cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("cancelado");
+            }
+            let path = path_of(t);
             let ocr = inkora_vision::ocr::recognize(&path, lang.as_deref())?;
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if d.is_multiple_of(10) || d == total {
+                progress(
+                    CopyPhase::Frames { done: d - 1, total },
+                    0.15 + 0.1 * d as f32 / total.max(1) as f32,
+                );
+            }
             let (w, h) = (ocr.width.max(1) as f32, ocr.height.max(1) as f32);
             let lines: Vec<Line> = ocr
                 .lines
@@ -578,13 +689,17 @@ impl Run<'_> {
                 .collect();
             if lines.is_empty() {
                 let _ = std::fs::remove_file(&path);
-                continue;
+                return Ok(None);
             }
-            frames.push(Frame {
+            Ok(Some(Frame {
                 t_ms: t.as_millis(),
                 file: path,
                 lines,
-            });
+            }))
+        });
+        let mut frames = Vec::new();
+        for f in read {
+            frames.extend(f?);
         }
         Ok(frames)
     }
@@ -606,14 +721,14 @@ impl Run<'_> {
             ],
         );
         let request = self
-            .request("documento-zona", prompt)?
+            .request_in("documento-zona", 0, prompt)?
             .with_schema("document_area", locate_schema())
             .with_images(images);
         let (a, _) = self.ai.json::<LocateAnswer>(
             self.shared,
             self.id,
             "documento-zona",
-            self.ai.for_task(AiTask::ReadScreen),
+            self.ai.for_task(AiTask::ScreenChecks),
             request,
             self.cancel,
         )?;
@@ -642,6 +757,7 @@ impl Run<'_> {
         picks: &[usize],
         description: &str,
         work: &Path,
+        slot: usize,
     ) -> Result<Vec<bool>> {
         let dir = work.join("miniaturas");
         let mut images = Vec::new();
@@ -662,14 +778,14 @@ impl Run<'_> {
             ],
         );
         let request = self
-            .request("documento-filtrar", prompt)?
+            .request_in("documento-filtrar", slot, prompt)?
             .with_schema("document_frames", screen_schema())
             .with_images(images);
         let (a, _) = self.ai.json::<ScreenAnswer>(
             self.shared,
             self.id,
             "documento-filtrar",
-            self.ai.for_task(AiTask::ReadScreen),
+            self.ai.for_task(AiTask::ScreenChecks),
             request,
             self.cancel,
         )?;
@@ -685,12 +801,86 @@ impl Run<'_> {
         Ok(shown)
     }
 
+    /// Copies every branch, all at the same time, saving after each batch.
+    #[allow(clippy::too_many_arguments)]
+    fn read_branches(
+        &self,
+        out: &PlannedOutput,
+        captures: &[Capture],
+        state: &mut State,
+        figures_dir: &Path,
+        index_in_plan: usize,
+        save: &(impl Fn(&State) -> Result<()> + Sync),
+        progress: &(impl Fn(CopyPhase, f32) + Sync),
+    ) -> Result<()> {
+        let branches = state.branches.clone().unwrap_or_default();
+        let total: usize = branches.iter().map(|b| b.batches().len()).sum();
+        let description = state.description.clone();
+        let shared = Mutex::new(std::mem::take(state));
+        let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let report = |st: &State| {
+            let done: usize = st.branches.iter().flatten().map(|b| b.batches_done).sum();
+            progress(
+                CopyPhase::Read { done, total },
+                0.3 + 0.45 * done as f32 / total.max(1) as f32,
+            );
+        };
+        report(&shared.lock().unwrap());
+        std::thread::scope(|s| {
+            for (b, start) in branches.into_iter().enumerate() {
+                let (shared, failed, description) = (&shared, &failed, &description);
+                let report = &report;
+                s.spawn(move || {
+                    let mut branch = start;
+                    let batches = branch.batches();
+                    while branch.batches_done < batches.len() {
+                        if failed.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let batch = &batches[branch.batches_done];
+                        if let Err(e) = self.read_batch(
+                            out,
+                            captures,
+                            batch,
+                            &mut branch,
+                            b,
+                            description,
+                            figures_dir,
+                            index_in_plan,
+                        ) {
+                            failed.lock().unwrap().get_or_insert(e);
+                            break;
+                        }
+                        branch.batches_done += 1;
+                        let mut st = shared.lock().unwrap();
+                        if let Some(all) = st.branches.as_mut() {
+                            all[b] = branch.clone();
+                        }
+                        if let Err(e) = save(&st) {
+                            failed.lock().unwrap().get_or_insert(e);
+                            break;
+                        }
+                        report(&st);
+                    }
+                });
+            }
+        });
+        *state = shared.into_inner().unwrap();
+        match failed.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn read_batch(
         &self,
         out: &PlannedOutput,
         captures: &[Capture],
         batch: &[usize],
-        state: &mut State,
+        branch: &mut Branch,
+        b: usize,
+        description: &str,
         figures_dir: &Path,
         index_in_plan: usize,
     ) -> Result<()> {
@@ -718,15 +908,15 @@ impl Run<'_> {
                 ("title", &self.session.title),
                 ("output_title", &out.title),
                 ("output_instructions", &out.instructions),
-                ("description", &state.description),
+                ("description", description),
                 ("count", &batch.len().to_string()),
-                ("document", &numbered(&state.pieces, DOC_CHARS)),
+                ("document", &context(&branch.pieces, captures, batch)),
                 ("ocr", &ocr),
             ],
         );
         let images: Vec<PathBuf> = batch.iter().map(|&c| captures[c].crop.clone()).collect();
         let request = self
-            .request("documento-leer", prompt)?
+            .request_in("documento-leer", b, prompt)?
             .with_schema("document_part", read_schema())
             .with_images(images);
         let (a, _) = self.ai.json::<ReadAnswer>(
@@ -746,10 +936,10 @@ impl Run<'_> {
                 .filter(|k| *k < batch.len());
             let saved = match k {
                 Some(k) if f.w > 1.0 && f.h > 1.0 => {
-                    state.figures += 1;
+                    branch.figures += 1;
                     let name = format!(
-                        "{index_in_plan}-{}-{}.jpg",
-                        captures[batch[k]].t_ms, state.figures
+                        "{index_in_plan}-{}-{b}-{}.jpg",
+                        captures[batch[k]].t_ms, branch.figures
                     );
                     let rect = [
                         (f.x / 100.0) as f32,
@@ -770,12 +960,12 @@ impl Run<'_> {
         }
 
         let t_ms = captures[batch[0]].t_ms;
+        let len = branch.pieces.len();
         let mut insertions: Vec<(usize, usize, Vec<String>)> = a
             .insertions
             .iter()
             .enumerate()
             .map(|(order, ins)| {
-                let len = state.pieces.len();
                 let at = match ins.after {
                     None => len,
                     Some(n) => usize::try_from(n).unwrap_or(0).min(len),
@@ -787,60 +977,83 @@ impl Run<'_> {
         // From the end backwards, so earlier positions stay valid; answers
         // for the same place keep their order.
         insertions.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let base = (b as u32 + 1) * 100_000;
         for (at, _, blocks) in insertions {
             let new: Vec<Piece> = blocks
                 .into_iter()
                 .map(|text| {
-                    state.next_id += 1;
+                    branch.next_id += 1;
                     Piece {
-                        id: state.next_id,
+                        id: base + branch.next_id,
                         text,
                         t_ms,
                         sources: batch.to_vec(),
                     }
                 })
                 .collect();
-            state.pieces.splice(at..at, new);
+            branch.pieces.splice(at..at, new);
         }
         Ok(())
     }
 
-    fn review(
+    /// Joins the branches into one copy and cleans it.
+    fn merge(
         &self,
         out: &PlannedOutput,
         range: (MediaTime, MediaTime),
+        captures: &[Capture],
         state: &mut State,
         progress: &impl Fn(CopyPhase, f32),
     ) -> Result<()> {
-        if state.pieces.is_empty() {
+        let branches: Vec<Branch> = state
+            .branches
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| !b.pieces.is_empty())
+            .collect();
+        let mut pieces: Vec<Piece> = branches.iter().flat_map(|b| b.pieces.clone()).collect();
+        if pieces.is_empty() {
+            state.pieces = pieces;
             return Ok(());
         }
-        // Windows of whole blocks, numbered as in the full copy.
-        let mut windows: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        let mut size = 0;
-        for (i, p) in state.pieces.iter().enumerate() {
-            if size > 0 && size + p.text.len() > REVIEW_CHARS {
-                windows.push((start, i));
-                start = i;
-                size = 0;
-            }
-            size += p.text.len() + 8;
-        }
-        windows.push((start, state.pieces.len()));
         let transcript = transcript_text(&self.segments, Some(range), 20_000);
-        let ids: Vec<u32> = state.pieces.iter().map(|p| p.id).collect();
+        let transcript = if transcript.trim().is_empty() {
+            "(sin transcripción)".to_string()
+        } else {
+            transcript
+        };
+        let ids: Vec<u32> = pieces.iter().map(|p| p.id).collect();
         let id_at = |n: i64| -> Option<u32> {
             usize::try_from(n - 1)
                 .ok()
                 .and_then(|i| ids.get(i))
                 .copied()
         };
+        let size: usize = pieces.iter().map(|p| p.text.len() + 8).sum();
+
+        // Windows of blocks: the whole copy when it fits, which is what
+        // lets the branches be put in order.
+        let windows: Vec<(usize, usize)> = if size <= MERGE_CHARS {
+            vec![(0, pieces.len())]
+        } else {
+            let mut w = Vec::new();
+            let (mut start, mut acc) = (0, 0);
+            for (i, p) in pieces.iter().enumerate() {
+                if acc > 0 && acc + p.text.len() > REVIEW_CHARS {
+                    w.push((start, i));
+                    (start, acc) = (i, 0);
+                }
+                acc += p.text.len() + 8;
+            }
+            w.push((start, pieces.len()));
+            w
+        };
+        let parts = windows.len();
         let mut removed: HashSet<u32> = HashSet::new();
         let mut replaced: Vec<(u32, String)> = Vec::new();
-        let mut order: Option<Vec<u32>> = None;
+        let mut order: Vec<u32> = Vec::new();
         let mut doubts: Vec<Doubt> = Vec::new();
-        let parts = windows.len();
         for (w, &(s, e)) in windows.iter().enumerate() {
             progress(
                 CopyPhase::Review {
@@ -849,37 +1062,33 @@ impl Run<'_> {
                 },
                 0.75 + 0.15 * w as f32 / parts as f32,
             );
-            let part = if parts > 1 {
-                format!(
-                    "Esta es la parte {} de {parts} de la copia (bloques {} a {}).\n\n",
-                    w + 1,
-                    s + 1,
-                    e
-                )
+            let (note, listing) = if parts == 1 {
+                listing_by_branch(&branches, captures)
             } else {
-                String::new()
+                (
+                    format!(
+                        "Esta es la parte {} de {parts} de la copia (bloques {} a {}), en el \
+                         orden de la grabación. Deja `order` vacío.\n\n",
+                        w + 1,
+                        s + 1,
+                        e
+                    ),
+                    numbered_range(&pieces, s, e),
+                )
             };
-            let listing = numbered_range(&state.pieces, s, e);
             let prompt = render(
                 REVIEW,
                 &[
                     ("title", &self.session.title),
                     ("output_title", &out.title),
                     ("output_instructions", &out.instructions),
-                    ("part", &part),
+                    ("part", &note),
                     ("document", &listing),
-                    (
-                        "transcript",
-                        if transcript.trim().is_empty() {
-                            "(sin transcripción)"
-                        } else {
-                            &transcript
-                        },
-                    ),
+                    ("transcript", &transcript),
                 ],
             );
             let request = self
-                .request("documento-revisar", prompt)?
+                .request_in("documento-revisar", w, prompt)?
                 .with_schema("review", review_schema());
             let (a, _) = self.ai.json::<ReviewAnswer>(
                 self.shared,
@@ -902,8 +1111,11 @@ impl Run<'_> {
                     .filter(|r| in_window(r.line))
                     .filter_map(|r| id_at(r.line).map(|id| (id, r.markdown))),
             );
-            if parts == 1 && !a.order.is_empty() {
-                order = Some(a.order.iter().filter_map(|n| id_at(*n)).collect());
+            if parts == 1 {
+                order = parse_order(&a.order, ids.len())
+                    .into_iter()
+                    .filter_map(|n| id_at(n as i64))
+                    .collect();
             }
             doubts.extend(
                 a.doubts
@@ -918,17 +1130,17 @@ impl Run<'_> {
                     }),
             );
         }
-        apply_review(&mut state.pieces, &removed, replaced, order);
+        apply_review(&mut pieces, &removed, replaced, &order);
         state.doubts = doubts
             .into_iter()
             .filter(|d| {
                 !d.fragment.trim().is_empty()
-                    && state
-                        .pieces
+                    && pieces
                         .iter()
                         .any(|p| p.id == d.piece && p.text.contains(d.fragment.as_str()))
             })
             .collect();
+        state.pieces = pieces;
         Ok(())
     }
 
@@ -953,73 +1165,90 @@ impl Run<'_> {
             }
         }
         groups.truncate(MAX_DOUBT_CALLS);
-        let total = groups.len();
-        for (g, (sources, list)) in groups.iter().enumerate() {
-            progress(
-                CopyPhase::Verify { done: g, total },
-                0.9 + 0.1 * g as f32 / total.max(1) as f32,
-            );
-            let images: Vec<PathBuf> = sources
-                .iter()
-                .filter_map(|&c| captures.get(c).map(|c| c.crop.clone()))
-                .collect();
-            if images.is_empty() {
-                continue;
-            }
-            let listing: String = list
-                .iter()
-                .enumerate()
-                .map(|(k, &i)| {
-                    let d = &state.doubts[i];
-                    let text = state
-                        .pieces
-                        .iter()
-                        .find(|p| p.id == d.piece)
-                        .map(|p| p.text.as_str())
-                        .unwrap_or_default();
-                    format!(
-                        "{}. En el bloque «{}», el fragmento «{}»: {}",
-                        k + 1,
-                        short(text, 400),
-                        d.fragment,
-                        d.question
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let prompt = render(
-                VERIFY,
-                &[
-                    ("title", &self.session.title),
-                    ("count", &images.len().to_string()),
-                    ("doubts", &listing),
-                ],
-            );
-            let request = self
-                .request("documento-verificar", prompt)?
-                .with_schema("checked", verify_schema())
-                .with_images(images);
-            let (a, _) = self.ai.json::<VerifyAnswer>(
-                self.shared,
-                self.id,
-                "documento-verificar",
-                self.ai.for_task(AiTask::ReadScreen),
-                request,
-                self.cancel,
-            )?;
-            for c in a.answers {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        progress(
+            CopyPhase::Verify {
+                done: 0,
+                total: groups.len(),
+            },
+            0.9,
+        );
+        let doubts = &state.doubts;
+        let pieces = &state.pieces;
+        let answers = par_map(
+            &groups,
+            PARALLEL,
+            |g, (sources, list)| -> Result<Vec<Checked>> {
+                let images: Vec<PathBuf> = sources
+                    .iter()
+                    .filter_map(|&c| captures.get(c).map(|c| c.crop.clone()))
+                    .collect();
+                if images.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let listing: String = list
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &i)| {
+                        let d = &doubts[i];
+                        let text = pieces
+                            .iter()
+                            .find(|p| p.id == d.piece)
+                            .map(|p| p.text.as_str())
+                            .unwrap_or_default();
+                        format!(
+                            "{}. En el bloque «{}», el fragmento «{}»: {}",
+                            k + 1,
+                            short(text, 400),
+                            d.fragment,
+                            d.question
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let prompt = render(
+                    VERIFY,
+                    &[
+                        ("title", &self.session.title),
+                        ("count", &images.len().to_string()),
+                        ("doubts", &listing),
+                    ],
+                );
+                let request = self
+                    .request_in("documento-verificar", g, prompt)?
+                    .with_schema("checked", verify_schema())
+                    .with_images(images);
+                let (a, _) = self.ai.json::<VerifyAnswer>(
+                    self.shared,
+                    self.id,
+                    "documento-verificar",
+                    self.ai.for_task(AiTask::ScreenChecks),
+                    request,
+                    self.cancel,
+                )?;
+                Ok(a.answers)
+            },
+        );
+        let mut fixes: Vec<(usize, String)> = Vec::new();
+        for ((_, list), answer) in groups.iter().zip(answers) {
+            for c in answer? {
                 let Some(&i) = usize::try_from(c.doubt - 1).ok().and_then(|k| list.get(k)) else {
                     continue;
                 };
-                let d = state.doubts[i].clone();
-                if let Some(p) = state.pieces.iter_mut().find(|p| p.id == d.piece) {
-                    let fixed = if c.visible && !c.text.trim().is_empty() {
-                        c.text.trim().to_string()
-                    } else {
-                        format!("{} [?]", d.fragment)
-                    };
-                    p.text = p.text.replacen(&d.fragment, &fixed, 1);
-                }
+                let fixed = if c.visible && !c.text.trim().is_empty() {
+                    c.text.trim().to_string()
+                } else {
+                    format!("{} [?]", state.doubts[i].fragment)
+                };
+                fixes.push((i, fixed));
+            }
+        }
+        for (i, fixed) in fixes {
+            let d = state.doubts[i].clone();
+            if let Some(p) = state.pieces.iter_mut().find(|p| p.id == d.piece) {
+                p.text = p.text.replacen(&d.fragment, &fixed, 1);
             }
         }
         Ok(())
@@ -1097,29 +1326,46 @@ fn median_box(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
 }
 
 /// Frames that show new lines where the document is, in time order, with
-/// how many lines are new.
+/// how many lines are new. While the person scrolls, a frame whose new
+/// lines are all still on screen in the next one is skipped: the next one
+/// shows them too, so about one frame per screenful is kept.
 fn novel_frames(frames: &[Frame], region: [f32; 4]) -> Vec<(usize, usize)> {
+    let keys: Vec<Vec<[String; 2]>> = frames
+        .iter()
+        .map(|f| {
+            f.lines_in(region)
+                .filter_map(|l| line_keys(&l.text))
+                .collect()
+        })
+        .collect();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut picked: Vec<(usize, usize)> = Vec::new(); // (frame, new lines)
-    for (i, f) in frames.iter().enumerate() {
-        let mut new = 0;
-        let mut total = 0;
-        let mut keys = Vec::new();
-        for l in f.lines_in(region) {
-            let Some([head, tail]) = line_keys(&l.text) else {
-                continue;
-            };
-            total += 1;
-            if !seen.contains(&head) && !seen.contains(&tail) {
-                new += 1;
-            }
-            keys.push(head);
-            keys.push(tail);
+    let mut picked: Vec<(usize, usize)> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let total = k.len();
+        if total < 3 {
+            continue;
         }
-        if total >= 3 && new >= MIN_NEW_LINES.min(total) {
-            seen.extend(keys);
-            picked.push((i, new));
+        let new: Vec<&[String; 2]> = k
+            .iter()
+            .filter(|[h, t]| !seen.contains(h) && !seen.contains(t))
+            .collect();
+        if new.len() < MIN_NEW_LINES.min(total) {
+            continue;
         }
+        let carried = keys.get(i + 1).is_some_and(|next| {
+            let there: HashSet<&String> = next.iter().flatten().collect();
+            let missing = new
+                .iter()
+                .filter(|[h, t]| !there.contains(h) && !there.contains(t))
+                .count();
+            // A misread letter or two in the next frame do not count.
+            missing <= new.len() / 10
+        });
+        if carried {
+            continue;
+        }
+        seen.extend(k.iter().flatten().cloned());
+        picked.push((i, new.len()));
     }
     picked
 }
@@ -1162,6 +1408,39 @@ fn crop_captures(
     Ok(captures)
 }
 
+/// Stretches of captures to copy at the same time, cut where the
+/// recording jumps the most near each even split (where the document was
+/// put away or another version came up).
+fn split_branches(captures: &[Capture]) -> Vec<Branch> {
+    let len = captures.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let n = len.div_ceil(BRANCH_CAPTURES).clamp(1, MAX_BRANCHES);
+    let mut cuts = vec![0];
+    for k in 1..n {
+        let last = *cuts.last().unwrap_or(&0);
+        let ideal = k * len / n;
+        let reach = (len / n / 3).max(1);
+        let lo = ideal.saturating_sub(reach).max(last + 1);
+        let hi = (ideal + reach).min(len - 1);
+        let cut = (lo..=hi)
+            .max_by_key(|&i| captures[i].t_ms.saturating_sub(captures[i - 1].t_ms))
+            .unwrap_or(ideal);
+        if cut > last && cut < len {
+            cuts.push(cut);
+        }
+    }
+    cuts.push(len);
+    cuts.windows(2)
+        .map(|w| Branch {
+            from: w[0],
+            to: w[1],
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn short(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -1173,26 +1452,59 @@ fn short(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// The copy as `[n] block` lines; past `max` characters every block is cut
-/// short, keeping its number.
-fn numbered(pieces: &[Piece], max: usize) -> String {
+/// What a batch sees of its branch's copy: all of it while short; past
+/// that, the headings and only the blocks near what its captures show,
+/// with the last few blocks. Numbers stay those of the whole copy.
+fn context(pieces: &[Piece], captures: &[Capture], batch: &[usize]) -> String {
     if pieces.is_empty() {
         return "(todavía nada)".into();
     }
-    let total: usize = pieces.iter().map(|p| p.text.len()).sum();
-    let cut = total > max;
-    pieces
+    let len = pieces.len();
+    let size: usize = pieces.iter().map(|p| p.text.len() + 8).sum();
+    if size <= CONTEXT_CHARS {
+        return numbered_range(pieces, 0, len);
+    }
+    let lettered: Vec<String> = pieces.iter().map(|p| letters(&p.text)).collect();
+    let mut show = vec![false; len];
+    let mut any = false;
+    for [h, t] in batch
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if cut && p.text.len() > 120 {
-                format!("[{}] {}…", i + 1, short(&p.text, 120))
-            } else {
-                format!("[{}] {}", i + 1, p.text)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .flat_map(|&c| captures[c].ocr.lines().filter_map(line_keys))
+    {
+        let hits: Vec<usize> = (0..len)
+            .filter(|&i| lettered[i].contains(h.as_str()) || lettered[i].contains(t.as_str()))
+            .collect();
+        // Lines repeated all over the document say nothing about where.
+        if hits.is_empty() || hits.len() > 3 {
+            continue;
+        }
+        any = true;
+        for i in hits {
+            let from = i.saturating_sub(CONTEXT_AROUND);
+            let to = (i + CONTEXT_AROUND).min(len - 1);
+            show[from..=to].iter_mut().for_each(|s| *s = true);
+        }
+    }
+    let tail = if any { CONTEXT_TAIL } else { 15 };
+    show[len.saturating_sub(tail)..]
+        .iter_mut()
+        .for_each(|s| *s = true);
+    let mut out = vec![
+        "(La copia es larga: se muestran los títulos de todo y, completos, los bloques cercanos \
+         a lo que se ve en estas capturas. «[…]» son bloques copiados que no se muestran.)"
+            .to_string(),
+    ];
+    let mut skipping = false;
+    for (i, p) in pieces.iter().enumerate() {
+        if show[i] || is_heading(p.text.trim()) {
+            out.push(format!("[{}] {}", i + 1, p.text));
+            skipping = false;
+        } else if !skipping {
+            out.push("[…]".into());
+            skipping = true;
+        }
+    }
+    out.join("\n\n")
 }
 
 fn numbered_range(pieces: &[Piece], start: usize, end: usize) -> String {
@@ -1202,6 +1514,74 @@ fn numbered_range(pieces: &[Piece], start: usize, end: usize) -> String {
         .map(|(k, p)| format!("[{}] {}", start + k + 1, p.text))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Every branch numbered as one copy, under a line saying what part of the
+/// recording it comes from, and the note that explains them.
+fn listing_by_branch(branches: &[Branch], captures: &[Capture]) -> (String, String) {
+    let at = |c: usize| {
+        captures
+            .get(c)
+            .map(|c| MediaTime::from_millis(c.t_ms).to_string())
+            .unwrap_or_default()
+    };
+    let mut n = 0;
+    let mut out = Vec::new();
+    for (k, b) in branches.iter().enumerate() {
+        if branches.len() > 1 {
+            out.push(format!(
+                "=== Parte {} · capturas de {} a {} ===",
+                k + 1,
+                at(b.from),
+                at(b.to.saturating_sub(1))
+            ));
+        }
+        for p in &b.pieces {
+            n += 1;
+            out.push(format!("[{n}] {}", p.text));
+        }
+    }
+    let note = if branches.len() > 1 {
+        format!(
+            "La copia se hizo en {} partes a la vez, cada una con un tramo de la grabación y \
+             numeradas seguidas. Las partes pueden repetir páginas (la persona volvió a una \
+             parte ya vista) o ser versiones distintas del mismo documento (por ejemplo, el \
+             formulario en blanco y uno rellenado).\n\n",
+            branches.len()
+        )
+    } else {
+        String::new()
+    };
+    (note, out.join("\n\n"))
+}
+
+/// Block numbers from `order`: `"12"` or ranges `"12-40"`, each at most
+/// once, within `1..=max`.
+fn parse_order(order: &[String], max: usize) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in order {
+        let item = item.trim().replace(['–', '—'], "-");
+        let (a, b) = match item.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<usize>(), b.trim().parse::<usize>()),
+            None => (item.parse::<usize>(), item.parse::<usize>()),
+        };
+        let (Ok(a), Ok(b)) = (a, b) else { continue };
+        if a == 0 || a > max || b == 0 {
+            continue;
+        }
+        let range: Vec<usize> = if a <= b {
+            (a..=b.min(max)).collect()
+        } else {
+            (b..=a).rev().collect()
+        };
+        for n in range {
+            if seen.insert(n) {
+                out.push(n);
+            }
+        }
+    }
+    out
 }
 
 /// `[[figura N]]` placeholders as saved images; unknown ones are dropped.
@@ -1253,12 +1633,17 @@ fn is_image(t: &str) -> bool {
     t.starts_with("[[imagen:") && t.ends_with("]]")
 }
 
-/// Splits Markdown into blocks: each heading, list item, image and table
-/// is one; consecutive text lines make one paragraph.
+fn is_fence(t: &str) -> bool {
+    t.starts_with("```")
+}
+
+/// Splits Markdown into blocks: each heading, list item, image, table and
+/// code block is one; consecutive text lines make one paragraph.
 fn split_blocks(markdown: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut para: Vec<&str> = Vec::new();
     let mut table: Vec<&str> = Vec::new();
+    let mut code: Option<Vec<&str>> = None;
     let flush = |para: &mut Vec<&str>, table: &mut Vec<&str>, out: &mut Vec<String>| {
         if !para.is_empty() {
             out.push(para.join(" "));
@@ -1271,7 +1656,18 @@ fn split_blocks(markdown: &str) -> Vec<String> {
     };
     for line in markdown.lines() {
         let t = line.trim();
-        if t.is_empty() {
+        if let Some(lines) = code.as_mut() {
+            lines.push(line);
+            if is_fence(t) && lines.len() > 1 {
+                out.push(lines.join("\n"));
+                code = None;
+            }
+            continue;
+        }
+        if is_fence(t) {
+            flush(&mut para, &mut table, &mut out);
+            code = Some(vec![t]);
+        } else if t.is_empty() {
             flush(&mut para, &mut table, &mut out);
         } else if is_table_row(t) {
             if !para.is_empty() {
@@ -1290,15 +1686,21 @@ fn split_blocks(markdown: &str) -> Vec<String> {
             para.push(t);
         }
     }
+    if let Some(lines) = code {
+        out.push(lines.join("\n"));
+    }
     flush(&mut para, &mut table, &mut out);
     out
 }
 
+/// Applies a review: fixes, removals and the new order. Blocks the order
+/// forgets (and nobody removed) stay, right after the block that came
+/// before them in the copy.
 fn apply_review(
     pieces: &mut Vec<Piece>,
     removed: &HashSet<u32>,
     replaced: Vec<(u32, String)>,
-    order: Option<Vec<u32>>,
+    order: &[u32],
 ) {
     for (id, text) in replaced {
         if let Some(p) = pieces.iter_mut().find(|p| p.id == id)
@@ -1308,23 +1710,34 @@ fn apply_review(
         }
     }
     pieces.retain(|p| !removed.contains(&p.id));
-    // A new order only counts if it has every block left, once.
-    if let Some(order) = order {
-        let mut wanted = order.clone();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let mut have: Vec<u32> = pieces.iter().map(|p| p.id).collect();
-        have.sort_unstable();
-        if wanted == have && order.len() == have.len() {
-            let mut sorted = Vec::with_capacity(pieces.len());
-            for id in order {
-                if let Some(i) = pieces.iter().position(|p| p.id == id) {
-                    sorted.push(pieces.remove(i));
-                }
-            }
-            *pieces = sorted;
-        }
+    if order.is_empty() {
+        return;
     }
+    let mut by_id: HashMap<u32, Piece> = pieces.iter().map(|p| (p.id, p.clone())).collect();
+    let mut sorted: Vec<u32> = order
+        .iter()
+        .filter(|id| by_id.contains_key(id))
+        .copied()
+        .collect::<Vec<_>>();
+    let mut placed: HashSet<u32> = HashSet::new();
+    sorted.retain(|id| placed.insert(*id));
+    let original: Vec<u32> = pieces.iter().map(|p| p.id).collect();
+    for (k, id) in original.iter().enumerate() {
+        if placed.contains(id) {
+            continue;
+        }
+        let at = original[..k]
+            .iter()
+            .rev()
+            .find_map(|prev| sorted.iter().position(|s| s == prev))
+            .map_or(0, |pos| pos + 1);
+        sorted.insert(at, *id);
+        placed.insert(*id);
+    }
+    *pieces = sorted
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect();
 }
 
 /// Table cells of a `| a | b |` row.
@@ -1337,19 +1750,26 @@ fn is_separator(row: &str) -> bool {
     row.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
-/// The copy as document blocks. A time goes on headings and on the first
-/// block read from each batch of captures.
+/// The copy as document blocks. Headings and figures keep the time they
+/// were seen at; the rest of the text goes without one.
 fn to_blocks(pieces: &[Piece]) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
-    let mut last_t: Option<u64> = None;
     for p in pieces {
-        let fresh = last_t != Some(p.t_ms);
-        last_t = Some(p.t_ms);
         let t0 = Some(MediaTime::from_millis(p.t_ms));
-        for (k, text) in split_blocks(&p.text).into_iter().enumerate() {
-            let t = (fresh && k == 0).then_some(t0).flatten();
+        for text in split_blocks(&p.text) {
             let first = text.lines().next().unwrap_or_default().trim().to_string();
-            if is_image(&first) {
+            if is_fence(&first) {
+                let language = first.trim_start_matches('`').trim().to_string();
+                let body: Vec<&str> = text.lines().skip(1).collect();
+                let body = match body.last() {
+                    Some(l) if is_fence(l.trim()) => &body[..body.len() - 1],
+                    _ => &body[..],
+                };
+                blocks.push(Block::Code {
+                    language: (!language.is_empty()).then_some(language),
+                    text: body.join("\n"),
+                });
+            } else if is_image(&first) {
                 let inner = &first["[[imagen:".len()..first.len() - 2];
                 let (file, caption) = inner.split_once('|').unwrap_or((inner, ""));
                 blocks.push(Block::Image {
@@ -1367,7 +1787,7 @@ fn to_blocks(pieces: &[Piece]) -> Vec<Block> {
             } else if let Some((ordered, rest)) = list_item(&first) {
                 let item = TimedText {
                     text: rest.to_string(),
-                    t,
+                    t: None,
                 };
                 match blocks.last_mut() {
                     Some(Block::List { items, ordered: o }) if *o == ordered => items.push(item),
@@ -1390,10 +1810,10 @@ fn to_blocks(pieces: &[Piece]) -> Vec<Block> {
                     {
                         prev.extend(rows)
                     }
-                    _ => blocks.push(Block::Table { rows, t }),
+                    _ => blocks.push(Block::Table { rows, t: None }),
                 }
             } else {
-                blocks.push(Block::Paragraph { text, t });
+                blocks.push(Block::Paragraph { text, t: None });
             }
         }
     }
@@ -1413,9 +1833,33 @@ mod tests {
         }
     }
 
+    fn frame(t_ms: u64, lines: &[&str]) -> Frame {
+        Frame {
+            t_ms,
+            file: PathBuf::new(),
+            lines: lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| Line {
+                    text: (*l).into(),
+                    cx: 0.5,
+                    cy: (i as f32 + 0.5) / lines.len() as f32,
+                })
+                .collect(),
+        }
+    }
+
+    fn capture(t_ms: u64) -> Capture {
+        Capture {
+            t_ms,
+            crop: PathBuf::new(),
+            ocr: String::new(),
+        }
+    }
+
     #[test]
     fn markdown_splits_into_blocks() {
-        let md = "# Título\nUna línea\ncontinúa aquí.\n\n- uno\n- dos\n| A | B |\n| --- | --- |\n| 1 | 2 |\n[[imagen:documentos/x.jpg|Pie]]\nFinal";
+        let md = "# Título\nUna línea\ncontinúa aquí.\n\n- uno\n- dos\n| A | B |\n| --- | --- |\n| 1 | 2 |\n[[imagen:documentos/x.jpg|Pie]]\n```html\n<p>a</p>\n\n<p>b</p>\n```\nFinal";
         assert_eq!(
             split_blocks(md),
             [
@@ -1425,13 +1869,14 @@ mod tests {
                 "- dos",
                 "| A | B |\n| --- | --- |\n| 1 | 2 |",
                 "[[imagen:documentos/x.jpg|Pie]]",
+                "```html\n<p>a</p>\n\n<p>b</p>\n```",
                 "Final"
             ]
         );
     }
 
     #[test]
-    fn blocks_keep_lists_tables_and_figures() {
+    fn blocks_keep_lists_tables_figures_and_code() {
         let pieces = vec![
             piece(1, "## Proceso de enrolado", 1000),
             piece(2, "1. Ingresar al sistema", 1000),
@@ -1439,10 +1884,12 @@ mod tests {
             piece(4, "| Campo | Valor |\n| --- | --- |\n| RUT | 1-9 |", 5000),
             piece(5, "| Nombre | Ana |", 9000),
             piece(6, "[[imagen:documentos/0-1-1.jpg|Asignar huella]]", 9000),
+            piece(7, "```sql\nSELECT 1;\n```", 9000),
+            piece(8, "Texto corrido.", 9000),
         ];
         let blocks = to_blocks(&pieces);
         assert!(
-            matches!(&blocks[0], Block::Heading { level: 2, text, .. } if text == "Proceso de enrolado")
+            matches!(&blocks[0], Block::Heading { level: 2, text, t: Some(_) } if text == "Proceso de enrolado")
         );
         assert!(matches!(&blocks[1], Block::List { items, ordered: true } if items.len() == 2));
         match &blocks[2] {
@@ -1450,23 +1897,41 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(&blocks[3], Block::Image { file, .. } if file == "documentos/0-1-1.jpg"));
+        assert!(
+            matches!(&blocks[4], Block::Code { language: Some(l), text } if l == "sql" && text == "SELECT 1;")
+        );
+        // Plain text carries no time: it is a detail of headings and figures.
+        assert!(matches!(&blocks[5], Block::Paragraph { t: None, .. }));
     }
 
     #[test]
     fn review_removes_replaces_and_reorders() {
         let mut pieces = vec![piece(1, "B", 0), piece(2, "A", 0), piece(3, "A copia", 0)];
         let removed: HashSet<u32> = [3].into();
-        apply_review(
-            &mut pieces,
-            &removed,
-            vec![(1, "B bien".into())],
-            Some(vec![2, 1]),
-        );
+        apply_review(&mut pieces, &removed, vec![(1, "B bien".into())], &[2, 1]);
         let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts, ["A", "B bien"]);
-        // An order that loses a block is ignored.
-        apply_review(&mut pieces, &HashSet::new(), vec![], Some(vec![1]));
-        assert_eq!(pieces.len(), 2);
+    }
+
+    #[test]
+    fn blocks_the_order_forgets_stay_after_their_neighbour() {
+        let mut pieces = vec![
+            piece(1, "a", 0),
+            piece(2, "b", 0),
+            piece(3, "c", 0),
+            piece(4, "x", 0),
+            piece(5, "y", 0),
+        ];
+        // The second branch (4, 5) goes first; 2 is forgotten.
+        apply_review(&mut pieces, &HashSet::new(), vec![], &[4, 5, 1, 3]);
+        let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["x", "y", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_order_takes_numbers_and_ranges() {
+        let order = ["3-5", "1", "2–2", "4", "9", "x", "7-6"].map(String::from);
+        assert_eq!(parse_order(&order, 7), [3, 4, 5, 1, 2, 7, 6]);
     }
 
     #[test]
@@ -1484,6 +1949,93 @@ mod tests {
         let b = line_keys("Una vez ingresados los datos del trabajador presionamos guardar, este proceso genera el registro en el ststema.").unwrap();
         assert_eq!(a[0], b[0]);
         assert!(line_keys("2 1 2 3 4 S 6").is_none());
+    }
+
+    #[test]
+    fn while_scrolling_one_frame_per_screenful_is_kept() {
+        // Twelve lines of a document, scrolled one line per frame with four
+        // lines on screen, then a jump to another page.
+        let doc: Vec<String> = (0..12)
+            .map(|i| format!("Esta es la línea número {i} del documento de prueba"))
+            .collect();
+        let words = [
+            "cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve",
+            "diez", "once",
+        ];
+        let doc: Vec<String> = doc
+            .iter()
+            .zip(words)
+            .map(|(l, w)| format!("{w} {l} {w}"))
+            .collect();
+        let mut frames: Vec<Frame> = (0..=8)
+            .map(|s| {
+                let lines: Vec<&str> = doc[s..s + 4].iter().map(String::as_str).collect();
+                frame(s as u64 * 1000, &lines)
+            })
+            .collect();
+        frames.push(frame(
+            20_000,
+            &[
+                "Otra página completamente distinta primera",
+                "Otra página completamente distinta segunda",
+                "Otra página completamente distinta tercera",
+            ],
+        ));
+        let picked = novel_frames(&frames, [0.0, 0.0, 1.0, 1.0]);
+        let times: Vec<u64> = picked.iter().map(|&(i, _)| frames[i].t_ms).collect();
+        // Every line is on some kept frame, with far fewer frames than nine.
+        let mut covered: HashSet<&str> = HashSet::new();
+        for &(i, _) in &picked {
+            covered.extend(frames[i].lines.iter().map(|l| l.text.as_str()));
+        }
+        assert!(
+            doc.iter().all(|l| covered.contains(l.as_str())),
+            "{times:?}"
+        );
+        assert!(picked.len() <= 5, "{times:?}");
+        assert_eq!(*times.last().unwrap(), 20_000);
+    }
+
+    #[test]
+    fn branches_split_where_the_recording_jumps() {
+        let mut caps: Vec<Capture> = (0..24).map(|i| capture(i * 1000)).collect();
+        // Another version of the document comes up after a long gap.
+        for c in caps.iter_mut().skip(10) {
+            c.t_ms += 500_000;
+        }
+        let branches = split_branches(&caps);
+        assert_eq!(branches.len(), 2);
+        assert_eq!((branches[0].from, branches[0].to), (0, 10));
+        assert_eq!((branches[1].from, branches[1].to), (10, 24));
+        assert_eq!(split_branches(&caps[..5]).len(), 1);
+        assert!(split_branches(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_copies_show_headings_and_the_part_near_the_captures() {
+        let mut pieces = vec![piece(1, "# Artículo 1", 0)];
+        for i in 2..200 {
+            pieces.push(piece(i, &format!("Párrafo de relleno número {i} con texto suficiente para ocupar sitio en la copia larga"), 0));
+        }
+        pieces[100].text = "El sistema deberá enviar el comprobante de marcación por correo".into();
+        let mut cap = capture(0);
+        cap.ocr = "El sistema deberá enviar el comprobante de marcación por correo".into();
+        let ctx = context(&pieces, &[cap], &[0]);
+        assert!(ctx.contains("[1] # Artículo 1"));
+        assert!(ctx.contains("[101] El sistema deberá"));
+        assert!(ctx.contains("[199] "));
+        assert!(!ctx.contains("[50] "));
+        assert!(ctx.len() < 8_000);
+    }
+
+    #[test]
+    fn par_map_keeps_the_order() {
+        let items: Vec<u64> = (0..20).collect();
+        let out = par_map(&items, 4, |i, x| {
+            std::thread::sleep(std::time::Duration::from_millis(20 - *x));
+            i as u64 * 10 + x
+        });
+        assert_eq!(out, (0..20).map(|x| x * 11).collect::<Vec<_>>());
     }
 
     #[test]

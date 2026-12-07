@@ -116,9 +116,8 @@ fn guide_names_the_option_changed_on_screen() {
             "vision" => AiTask::Vision,
             "resumen" => AiTask::Summary,
             "guia" => AiTask::Guide,
-            "documento-zona" | "documento-filtrar" | "documento-leer" | "documento-verificar" => {
-                AiTask::ReadScreen
-            }
+            "documento-leer" => AiTask::ReadScreen,
+            "documento-zona" | "documento-filtrar" | "documento-verificar" => AiTask::ScreenChecks,
             "documento-revisar" => AiTask::Review,
             _ => AiTask::Custom,
         };

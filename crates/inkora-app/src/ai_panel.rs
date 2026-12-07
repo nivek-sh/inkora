@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use inkora_core::{
     Block, BriefPlan, Document, Guide, MediaTime, OutputKind, SessionId, SessionMap, Summary,
-    Timestamp,
+    TimeMarks, Timestamp,
 };
 use inkora_export::{ExportContext, GAP_TEXT};
 use inkora_store::OutputRow;
@@ -125,8 +125,14 @@ impl AiPanel {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let store = self.store.borrow();
         self.error = None;
+        let settings = inkora_pipeline::load_ai_settings(&store);
         match store.current_outputs(self.session) {
-            Ok(rows) => self.outputs = rows.into_iter().filter_map(shown).collect(),
+            Ok(rows) => {
+                self.outputs = rows
+                    .into_iter()
+                    .filter_map(|r| shown(r, settings.times))
+                    .collect()
+            }
             Err(e) => self.error = Some(format!("No se pudieron leer los resultados: {e}").into()),
         }
         self.plan = store
@@ -135,7 +141,6 @@ impl AiPanel {
             .flatten()
             .and_then(|b| store.brief_plan(b.id).ok().flatten())
             .and_then(|json| serde_json::from_str(&json).ok());
-        let settings = inkora_pipeline::load_ai_settings(&store);
         // Who does the work, in a few words: one name, or each distinct one.
         let mut who: Vec<String> = Vec::new();
         for task in inkora_ai::AiTask::ALL {
@@ -265,8 +270,10 @@ fn same_title(row: &OutputRow, kind: OutputKind, title: &str) -> bool {
     !matches!(kind, OutputKind::Custom | OutputKind::Literal) || row.title == title
 }
 
-/// An output row turned into a document to show; unreadable ones are left out.
-fn shown(row: OutputRow) -> Option<Shown> {
+/// An output row turned into a document to show, with the times the
+/// settings ask for (the map keeps all: they are what it is for);
+/// unreadable ones are left out.
+fn shown(row: OutputRow, times: TimeMarks) -> Option<Shown> {
     let (label, doc) = match row.kind {
         OutputKind::Map => (
             "Mapa".to_string(),
@@ -281,6 +288,10 @@ fn shown(row: OutputRow) -> Option<Shown> {
             inkora_export::guide_document(&row.parse::<Guide>()?),
         ),
         OutputKind::Custom | OutputKind::Literal => (row.title.clone(), row.parse::<Document>()?),
+    };
+    let doc = match row.kind {
+        OutputKind::Map => doc.tidy(),
+        _ => doc.tidy().with_times(times),
     };
     Some(Shown { row, label, doc })
 }
@@ -969,6 +980,33 @@ impl AiPanel {
                         }))
                         .into_any_element()
                 }
+                Block::Code { language, text } => v_flex()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(ui::line())
+                    .bg(ui::sunken())
+                    .px_3()
+                    .py_2()
+                    .gap_0p5()
+                    .children(language.as_ref().map(|l| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(l.clone()))
+                    }))
+                    .children(text.lines().map(|line| {
+                        div()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line.replace('\t', "    ")
+                            }))
+                    }))
+                    .into_any_element(),
             };
             out.push(el);
         }

@@ -17,7 +17,8 @@ mod transcript;
 
 pub use analysis::{
     Block, BriefPlan, Chapter, Document, Frame, Guide, GuideStep, Moment, MomentKind, OutputKind,
-    PlannedOutput, Rect, SessionMap, Summary, SummarySection, TimedText, VisualFinding,
+    PlannedOutput, Rect, SessionMap, Summary, SummarySection, TimeMarks, TimedText, VisualFinding,
+    markdown_table,
 };
 pub use brief::{Brief, BriefId, normalize_brief_text};
 pub use job::{Job, JobStage, JobStatus, TranscribeOptions};

@@ -19,7 +19,7 @@ Texto que el OCR leyó en cada captura (puede tener errores; sirve de pista para
 {{ocr}}
 </ocr>
 
-Tu tarea: añadir al documento **solo lo que todavía no está copiado**, en su sitio.
+Tu tarea: añadir al documento **solo lo que todavía no está copiado**, en su sitio. Otros tramos de la grabación se copian a la vez y se unen después: copia todo lo que muestren tus capturas y no esté arriba, aunque creas que otro tramo lo tendrá.
 
 Reglas:
 - Copia el texto palabra por palabra, en su idioma. No resumas, no redactes de nuevo, no completes frases que no se ven, no traduzcas.

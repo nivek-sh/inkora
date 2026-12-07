@@ -139,6 +139,7 @@ pub(crate) fn forget_output(state: Option<&str>, index: usize) -> String {
     state
         .done
         .retain(|k| k != &prefix && !k.starts_with(&format!("{prefix}:")));
+    state.keep = true;
     serde_json::to_string(&state).unwrap_or_default()
 }
 
@@ -146,6 +147,10 @@ pub(crate) fn forget_output(state: Option<&str>, index: usize) -> String {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ResumeState {
     done: Vec<String>,
+    /// Asked to redo one output only: the next run keeps the other steps
+    /// even if the inputs changed meanwhile, instead of starting over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep: bool,
 }
 
 #[derive(Default)]
@@ -200,12 +205,20 @@ impl AnalyzeStage {
         let input_hash = input_hash(&session, &segments, &notes, brief.as_ref(), &ai, &settings);
         let state: ResumeState = {
             let store = shared.store();
+            let saved = |store: &Store| -> Result<ResumeState> {
+                Ok(store
+                    .job(id, JobStage::Analyze)?
+                    .and_then(|j| j.state)
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default())
+            };
+            if saved(&store)?.keep {
+                store.adopt_input_hash(id, JobStage::Analyze, &input_hash)?;
+            }
             store.start_job(id, JobStage::Analyze, &input_hash)?;
-            store
-                .job(id, JobStage::Analyze)?
-                .and_then(|j| j.state)
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
+            let mut state = saved(&store)?;
+            state.keep = false;
+            state
         };
         let mut run = Run {
             shared,
@@ -969,6 +982,18 @@ fn blocks_from_answer(
                     }),
                 }
             }
+            "code" => blocks.push(Block::Code {
+                language: b.language.filter(|l| !l.trim().is_empty()),
+                text: strip_fences(&b.text),
+            }),
+            "table" => {
+                let rows = inkora_core::markdown_table(&b.text);
+                if rows.is_empty() {
+                    blocks.push(Block::Paragraph { text: b.text, t });
+                } else {
+                    blocks.push(Block::Table { rows, t });
+                }
+            }
             "image" => {
                 let visual = b
                     .moment
@@ -990,6 +1015,15 @@ fn blocks_from_answer(
         }
     }
     blocks
+}
+
+/// Code without the ``` lines a model may put around it anyway.
+fn strip_fences(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let from = usize::from(lines.first().is_some_and(|l| l.trim().starts_with("```")));
+    let to = lines.len()
+        - usize::from(lines.len() > from && lines.last().is_some_and(|l| l.trim() == "```"));
+    lines[from..to].join("\n")
 }
 
 fn media_key(session: &Session) -> String {

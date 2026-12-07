@@ -337,6 +337,17 @@ fn jobs_resume_only_with_the_same_inputs() {
     assert_eq!(job.state, None);
     assert_eq!(job.progress, 0.0);
 
+    // Redoing one part only: the new inputs are adopted and the state kept.
+    store
+        .update_job_progress(id, JobStage::Transcribe, 0.7, Some(r#"{"chunks_done":5}"#))
+        .unwrap();
+    store
+        .adopt_input_hash(id, JobStage::Transcribe, "h3")
+        .unwrap();
+    store.start_job(id, JobStage::Transcribe, "h3").unwrap();
+    let job = store.job(id, JobStage::Transcribe).unwrap().unwrap();
+    assert_eq!(job.state.as_deref(), Some(r#"{"chunks_done":5}"#));
+
     store
         .finish_job(id, JobStage::Transcribe, JobStatus::Done, None)
         .unwrap();

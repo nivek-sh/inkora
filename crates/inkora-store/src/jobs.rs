@@ -112,6 +112,22 @@ impl Store {
         Ok(())
     }
 
+    /// Takes `input_hash` as the job's inputs without forgetting what it
+    /// did, so a run asked to redo only one part keeps the rest even when
+    /// the inputs changed since (new prompts after an update).
+    pub fn adopt_input_hash(
+        &self,
+        session: SessionId,
+        stage: JobStage,
+        input_hash: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET input_hash = ?3 WHERE session_id = ?1 AND stage = ?2",
+            params![session.0.to_string(), stage.as_str(), input_hash],
+        )?;
+        Ok(())
+    }
+
     /// Forgets what a job already did, so its next run starts from scratch
     /// even with the same inputs ("transcribe again").
     pub fn reset_job(&self, session: SessionId, stage: JobStage) -> Result<()> {

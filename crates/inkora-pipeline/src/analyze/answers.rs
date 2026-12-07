@@ -303,6 +303,9 @@ pub(crate) struct BlockAnswer {
     pub level: Option<i64>,
     pub t: Option<String>,
     pub moment: Option<i64>,
+    /// For `code`: its language, if any.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 pub(crate) fn custom_schema() -> Value {
@@ -311,12 +314,13 @@ pub(crate) fn custom_schema() -> Value {
         array(object(&[
             (
                 "type",
-                json!({"type": "string", "enum": ["heading", "paragraph", "bullet", "numbered", "image"]}),
+                json!({"type": "string", "enum": ["heading", "paragraph", "bullet", "numbered", "table", "code", "image"]}),
             ),
             ("text", string()),
             ("level", json!({"type": ["integer", "null"]})),
             ("t", nullable_string()),
             ("moment", json!({"type": ["integer", "null"]})),
+            ("language", nullable_string()),
         ])),
     )])
 }
