@@ -199,3 +199,146 @@ fn list_is_most_recent_first() {
     store.touch_session(old.id).unwrap();
     assert_eq!(store.list_sessions().unwrap()[0].title, "Vieja");
 }
+
+fn segment(start: u64, end: u64, text: &str) -> inkora_core::TranscriptSegment {
+    inkora_core::TranscriptSegment {
+        start: t(start),
+        end: t(end),
+        text: text.into(),
+        confidence: Some(0.9),
+        words: vec![inkora_core::Word {
+            start: t(start),
+            end: t(end),
+            text: text.into(),
+            prob: 0.9,
+        }],
+    }
+}
+
+#[test]
+fn transcript_chunks_replace_from_the_resumed_chunk() {
+    let mut store = Store::open_in_memory().unwrap();
+    let session = imported("Transcripción");
+    store.create_session(&session, &[], None).unwrap();
+    store
+        .save_transcript_chunk(
+            session.id,
+            0,
+            &[segment(0, 1_000, "uno"), segment(1_000, 2_000, "dos")],
+        )
+        .unwrap();
+    store
+        .save_transcript_chunk(session.id, 1, &[segment(300_000, 301_000, "parcial")])
+        .unwrap();
+    // The app was closed during chunk 1: redoing it must not duplicate text.
+    store
+        .save_transcript_chunk(session.id, 1, &[segment(300_000, 301_500, "tres")])
+        .unwrap();
+    let texts: Vec<_> = store
+        .transcript(session.id)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.text)
+        .collect();
+    assert_eq!(texts, ["uno", "dos", "tres"]);
+    let with_words = store.transcript_with_words(session.id).unwrap();
+    assert_eq!(with_words[2].words[0].text, "tres");
+    assert!(store.has_transcript(session.id).unwrap());
+
+    store.truncate_transcript(session.id, 0).unwrap();
+    assert!(!store.has_transcript(session.id).unwrap());
+    assert!(store.search(session.id, "uno", 10).unwrap().is_empty());
+}
+
+#[test]
+fn search_finds_transcript_and_notes_ignoring_accents() {
+    let mut store = Store::open_in_memory().unwrap();
+    let session = imported("Buscar");
+    let other = imported("Otra");
+    store.create_session(&session, &[], None).unwrap();
+    store.create_session(&other, &[], None).unwrap();
+    store
+        .save_transcript_chunk(
+            session.id,
+            0,
+            &[
+                segment(5_000, 8_000, "Ahora ejecutamos el escaneo de puertos"),
+                segment(9_000, 12_000, "y revisamos la configuración"),
+            ],
+        )
+        .unwrap();
+    store
+        .save_transcript_chunk(other.id, 0, &[segment(1_000, 2_000, "escaneo ajeno")])
+        .unwrap();
+    store
+        .add_note(
+            session.id,
+            &Note::new(t(7_000), "Ojo con el escáner", NoteOrigin::Review),
+        )
+        .unwrap();
+
+    let hits = store.search(session.id, "configuracion", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].t, t(9_000));
+    assert!(
+        hits[0]
+            .snippet
+            .contains(&format!("{MATCH_START}configuración{MATCH_END}"))
+    );
+
+    // Prefix match on the last word, across transcript and notes, in time order.
+    let hits = store.search(session.id, "escan", 10).unwrap();
+    let got: Vec<_> = hits.iter().map(|h| (h.source, h.t.as_millis())).collect();
+    assert_eq!(
+        got,
+        [
+            (SearchSource::Transcript, 5_000),
+            (SearchSource::Note, 7_000)
+        ]
+    );
+    assert!(store.search(session.id, "  \"", 10).unwrap().is_empty());
+}
+
+#[test]
+fn jobs_resume_only_with_the_same_inputs() {
+    use inkora_core::{JobStage, JobStatus, TranscribeOptions};
+
+    let store = {
+        let mut s = Store::open_in_memory().unwrap();
+        s.create_session(&imported("Job"), &[], None).unwrap();
+        s
+    };
+    let id = store.list_sessions().unwrap()[0].id;
+    let opts = TranscribeOptions {
+        language: Some("es".into()),
+    };
+    store.queue_job(id, JobStage::Transcribe, &opts).unwrap();
+    assert_eq!(store.pending_jobs().unwrap(), [(id, JobStage::Transcribe)]);
+
+    store.start_job(id, JobStage::Transcribe, "h1").unwrap();
+    store
+        .update_job_progress(id, JobStage::Transcribe, 0.5, Some(r#"{"chunks_done":3}"#))
+        .unwrap();
+    // Restarted with the same inputs: state survives.
+    store.queue_job(id, JobStage::Transcribe, &opts).unwrap();
+    store.start_job(id, JobStage::Transcribe, "h1").unwrap();
+    let job = store.job(id, JobStage::Transcribe).unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.options, opts);
+    assert_eq!(job.state.as_deref(), Some(r#"{"chunks_done":3}"#));
+    assert!((job.progress - 0.5).abs() < 1e-6);
+
+    // Different inputs (e.g. another model): start over.
+    store.start_job(id, JobStage::Transcribe, "h2").unwrap();
+    let job = store.job(id, JobStage::Transcribe).unwrap().unwrap();
+    assert_eq!(job.state, None);
+    assert_eq!(job.progress, 0.0);
+
+    store
+        .finish_job(id, JobStage::Transcribe, JobStatus::Done, None)
+        .unwrap();
+    assert!(store.pending_jobs().unwrap().is_empty());
+    let jobs = store.jobs_by_session(JobStage::Transcribe).unwrap();
+    assert_eq!(jobs[&id].status, JobStatus::Done);
+    assert_eq!(jobs[&id].progress, 1.0);
+}

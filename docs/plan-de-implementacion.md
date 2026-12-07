@@ -131,7 +131,7 @@ Cada etapa guarda su resultado con un `input_hash` (entradas + modelo + versión
    La UI muestra el plan para que el usuario lo confirme o corrija antes de las etapas caras. Sin instrucciones, el pipeline usa el plan por defecto (resumen + guía).
 1. **Probe**: duración, pistas, fps, resolución (`ffprobe`).
 2. **Extraer audio**: WAV 16 kHz mono. Si hay pista de micrófono separada (grabaciones de Inkora), transcribir esa: es la voz del locutor sin ruido de la app.
-3. **Transcribir**: whisper.cpp con VAD, idioma autodetectado o fijado en ajustes, timestamps por palabra. Progreso en vivo hacia la UI.
+3. **Transcribir**: whisper.cpp con VAD, idioma autodetectado o fijado por el usuario, timestamps por palabra. Progreso en vivo hacia la UI. Corre en segundo plano desde el archivo, sin reproducirlo, por bloques de ~5 minutos que se guardan al terminar cada uno.
 4. **Capítulos**: el LLM divide la transcripción en secciones con título y rango de tiempo. Para videos largos, por ventanas con solapamiento (map-reduce).
 5. **Detectar momentos**. Tres fuentes combinadas:
    - *Transcripción*: el LLM marca frases donde se muestra sin explicar ("aquí podemos ver…", "hacemos esto", "como ven en pantalla") y devuelve rango y qué hay que averiguar visualmente.
@@ -259,8 +259,34 @@ Pruebas manuales: notas fluidas durante la reproducción (S1) y micrófono a −
 - Extracción de audio, gestión y descarga de modelos Whisper, transcripción en segundo plano con progreso.
 - Panel de transcripción sincronizado y búsqueda FTS5.
 - Sistema de jobs reanudable con `input_hash`.
+- **Transcribir sin mirar ni escuchar.** La transcripción no depende del reproductor: lee el audio directamente del archivo, así que sigue con la ventana minimizada o tapada, con otra sesión abierta o con el video en pausa, y no suena nada. El usuario puede dejarla corriendo mientras hace otras cosas en el equipo:
+  - el trabajo corre con prioridad baja (y, en CPU, con la mitad de los núcleos) para no entorpecer al resto del equipo;
+  - el progreso se ve en el botón de la barra de tareas y en la lista de sesiones, y el botón parpadea al terminar si la ventana no está al frente;
+  - se puede pedir al importar ("Transcribir al importar") y queda en cola si ya hay otra en curso;
+  - al cerrar con una transcripción en curso, Inkora ofrece minimizar; si se cierra igual, retoma en el siguiente arranque desde el último bloque guardado.
 
-**Salida:** un video de 30 minutos se transcribe sin congelar la UI, la transcripción sigue al reproductor y al cerrar a mitad la app retoma donde quedó.
+**Salida:** un video de 30 minutos se transcribe sin congelar la UI, también con la app minimizada y sin reproducir el video; la transcripción sigue al reproductor y al cerrar a mitad la app retoma donde quedó.
+
+**Estado (2026-12-06):** completada. Criterio de salida comprobado en la app con un video de 30 minutos (build CUDA, RTX 4060 Ti, ~10 s por bloque de 5 minutos): se transcribió al importar con el video en pausa; siguió con la ventana minimizada; al cerrar en el bloque 5 de 6 retomó en el 6 al volver a abrir, sin repetir líneas; el panel siguió al reproductor tras saltar al minuto 12; y la búsqueda de «politica» encontró «política».
+- Crates nuevos:
+  - `inkora-transcribe`: catálogo de modelos con descarga reanudable y verificación SHA-256, bloques de ~5 minutos cortados en silencios, y motor whisper.cpp con VAD Silero y tiempos por palabra;
+  - `inkora-pipeline`: cola con un hilo de prioridad baja y su propia conexión a SQLite.
+- `inkora-media` extrae el audio con ffmpeg (sin ventana de consola y con prioridad baja) y prefiere la pista `mic`.
+- SQLite v2:
+  - tablas `jobs`, `transcript_segments` y `transcript_words`;
+  - FTS5 (`transcript_fts`, `notes_fts`) que ignora tildes y mayúsculas;
+  - la última palabra de la búsqueda cuenta como prefijo.
+- Reanudación: el `input_hash` cubre versión del pipeline, huella del archivo, pista, modelo e idioma.
+  - Cada bloque se guarda al terminar.
+  - Si algo cambia, se empieza de cero.
+  - «Rehacer» fuerza el reinicio.
+- Modelo por defecto: large-v3-turbo q5 con GPU y small en CPU (`INKORA_WHISPER_MODEL` para otro). Se descarga la primera vez a `models/`.
+- Idioma: español, inglés o detección automática, al importar o desde el panel.
+- whisper-rs 0.16: `set_abort_callback_safe` registra mal el callback y hace fallar el encoder. Se usa la API cruda con un puntero al indicador de cancelación.
+- Pendiente para más adelante:
+  - elegir modelo desde la UI;
+  - mostrar las palabras con baja confianza;
+  - exportar la transcripción (SRT/VTT).
 
 ### Fase 3 — Entender lo mostrado
 

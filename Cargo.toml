@@ -4,17 +4,22 @@ members = [
     "crates/inkora-core",
     "crates/inkora-store",
     "crates/inkora-media",
+    "crates/inkora-transcribe",
+    "crates/inkora-pipeline",
     "crates/inkora-app",
     "spikes/s1-player",
     "spikes/s2-capture",
     "spikes/s3-whisper",
 ]
-# The spikes link native libraries (libmpv, libobs, whisper.cpp) that need
-# extra setup. `cargo build` / `cargo test` without `-p` only touch the app.
+# The spikes link native libraries (libmpv, libobs) that need extra setup.
+# `cargo build` / `cargo test` without `-p` only touch the app and its crates.
+# whisper.cpp (inkora-transcribe) needs CMake and LLVM/clang to build.
 default-members = [
     "crates/inkora-core",
     "crates/inkora-store",
     "crates/inkora-media",
+    "crates/inkora-transcribe",
+    "crates/inkora-pipeline",
     "crates/inkora-app",
 ]
 
@@ -28,6 +33,8 @@ publish = false
 inkora-core = { path = "crates/inkora-core" }
 inkora-store = { path = "crates/inkora-store" }
 inkora-media = { path = "crates/inkora-media" }
+inkora-transcribe = { path = "crates/inkora-transcribe" }
+inkora-pipeline = { path = "crates/inkora-pipeline" }
 
 # UI. gpui-kit pins a matching GPUI snapshot (gpui-pre) so GPUI and
 # gpui-component always agree. Move to zed-industries/gpui once it ships.
@@ -48,6 +55,10 @@ sha2 = "0.11"
 libloading = "0.9"
 raw-window-handle = "0.6"
 tempfile = "3"
+# Native TLS (SChannel on Windows): no C crypto library to build.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+# Pinned: ADR 0003 measured this version. `tracing_backend` routes whisper.cpp logs.
+whisper-rs = { version = "=0.16.0", features = ["tracing_backend"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

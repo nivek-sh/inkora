@@ -4,15 +4,17 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, ExternalPaths, FontWeight, IntoElement, PathPromptOptions, Render,
-    SharedString, Subscription, Window, div, px,
+    Context, Entity, ExternalPaths, FontWeight, IntoElement, PathPromptOptions, PromptLevel,
+    Render, SharedString, Subscription, Window, div, px,
 };
 use inkora_core::SessionId;
 use inkora_store::SessionSummary;
 
 use crate::SharedStore;
 use crate::import::{ImportEvent, ImportForm};
+use crate::jobs::{JobState, Jobs, JobsEvent};
 use crate::session_view::{SessionEvent, SessionView};
+use crate::win::{self, Taskbar};
 
 enum Main {
     Welcome,
@@ -24,10 +26,13 @@ enum Main {
 /// form or the open session.
 pub struct Workspace {
     store: SharedStore,
+    jobs: Entity<Jobs>,
+    taskbar: Taskbar,
     sessions: Vec<SessionSummary>,
     main: Main,
     error: Option<SharedString>,
     _main_subscription: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
@@ -35,17 +40,35 @@ impl Workspace {
     /// otherwise the most recent session is reopened.
     pub fn new(
         store: SharedStore,
+        jobs: Entity<Jobs>,
         import: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let subscriptions = vec![
+            cx.observe_in(&jobs, window, |this, _, window, cx| {
+                this.update_taskbar(window, cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(&jobs, window, |_, _, event: &JobsEvent, window, _| {
+                // Finished while the user was elsewhere: flash the taskbar button.
+                if matches!(event, JobsEvent::Ended) && !window.is_window_active() {
+                    win::flash(window);
+                }
+            }),
+        ];
+        confirm_close_while_working(jobs.clone(), window, cx);
         let mut this = Self {
             store,
+            jobs,
+            taskbar: Taskbar::new(),
             sessions: Vec::new(),
             main: Main::Welcome,
             error: None,
             _main_subscription: None,
+            _subscriptions: subscriptions,
         };
+        this.update_taskbar(window, cx);
         this.refresh_sessions();
         if let Some(path) = import {
             this.start_import(path, window, cx);
@@ -53,6 +76,12 @@ impl Workspace {
             this.open_session(first, window, cx);
         }
         this
+    }
+
+    /// Progress on the taskbar button, visible with the window minimized.
+    fn update_taskbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fraction = self.jobs.read(cx).running().map(|(_, f)| f);
+        self.taskbar.set(window, fraction);
     }
 
     fn refresh_sessions(&mut self) {
@@ -108,7 +137,12 @@ impl Workspace {
         let store = self.store.clone();
         let form = cx.new(|cx| ImportForm::new(store, path, window, cx));
         let sub = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
-            ImportEvent::Imported(id) => {
+            ImportEvent::Imported { id, transcribe } => {
+                if let Some(options) = transcribe {
+                    let (id, options) = (*id, options.clone());
+                    this.jobs
+                        .update(cx, |jobs, cx| jobs.transcribe(id, options, false, cx));
+                }
                 this.refresh_sessions();
                 this.open_session(*id, window, cx);
             }
@@ -150,7 +184,8 @@ impl Workspace {
         self.set_main(Main::Welcome, None, cx);
         window.set_window_title(&format!("Inkora · {}", session.title));
         let store = self.store.clone();
-        let view = cx.new(|cx| SessionView::new(store, session, window, cx));
+        let jobs = self.jobs.clone();
+        let view = cx.new(|cx| SessionView::new(store, jobs, session, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             SessionEvent::Changed => {
                 this.refresh_sessions();
@@ -168,9 +203,17 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let active = self.active_session(cx);
+        let jobs = self.jobs.read(cx);
         let rows = self.sessions.iter().enumerate().map(|(i, s)| {
             let id = s.id;
             let is_active = active == Some(id);
+            let job = jobs.state(id);
+            let badge = job.and_then(JobState::badge);
+            let badge_color = match job {
+                Some(JobState::Failed(_)) => theme.danger,
+                Some(JobState::Cancelled { .. }) => theme.muted_foreground,
+                _ => theme.primary,
+            };
             let mut meta = Vec::new();
             if let Some(d) = s.duration {
                 meta.push(d.to_string());
@@ -201,6 +244,7 @@ impl Workspace {
                         .text_color(theme.muted_foreground)
                         .child(meta.join(" · ")),
                 )
+                .children(badge.map(|b| div().text_xs().text_color(badge_color).child(b)))
         });
 
         v_flex()
@@ -319,4 +363,46 @@ impl Render for Workspace {
                     .child(div().flex_1().min_h_0().child(main)),
             )
     }
+}
+
+/// Closing the window stops the transcription (it resumes on the next
+/// start). Offers to minimize instead, so it keeps going.
+fn confirm_close_while_working(
+    jobs: Entity<Jobs>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    window.on_window_should_close(cx, move |window, cx| {
+        if !jobs.read(cx).any_active() {
+            return true;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Hay una transcripción en curso",
+            Some(
+                "Si cierras Inkora se detiene y continúa donde quedó la próxima vez que lo \
+                 abras. Minimizado sigue trabajando.",
+            ),
+            &["Minimizar", "Cerrar de todos modos", "Cancelar"],
+            cx,
+        );
+        let jobs = jobs.clone();
+        window
+            .spawn(cx, async move |cx| match answer.await {
+                Ok(0) => {
+                    cx.update(|window, _| window.minimize_window()).ok();
+                }
+                Ok(1) => {
+                    cx.update(|_, cx| {
+                        // Stop the worker cleanly (it saves its state) before quitting.
+                        jobs.update(cx, |jobs, _| jobs.shutdown());
+                        cx.quit();
+                    })
+                    .ok();
+                }
+                _ => {}
+            })
+            .detach();
+        false
+    });
 }

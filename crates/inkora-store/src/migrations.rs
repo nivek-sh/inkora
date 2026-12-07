@@ -68,6 +68,77 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     "#,
+    // 2: background jobs, transcript and full-text search.
+    r#"
+    CREATE TABLE jobs (
+        session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        stage       TEXT NOT NULL,
+        status      TEXT NOT NULL,
+        progress    REAL NOT NULL DEFAULT 0,
+        options     TEXT,
+        input_hash  TEXT,
+        state       TEXT,
+        error       TEXT,
+        created_at  INTEGER NOT NULL,
+        started_at  INTEGER,
+        finished_at INTEGER,
+        PRIMARY KEY (session_id, stage)
+    );
+
+    CREATE TABLE transcript_segments (
+        id         INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        -- Audio chunk that produced the segment; resuming redoes from a chunk on.
+        chunk      INTEGER NOT NULL,
+        start_ms   INTEGER NOT NULL,
+        end_ms     INTEGER NOT NULL,
+        text       TEXT NOT NULL,
+        confidence REAL
+    );
+    CREATE INDEX transcript_by_time ON transcript_segments(session_id, start_ms);
+
+    CREATE TABLE transcript_words (
+        segment_id INTEGER NOT NULL REFERENCES transcript_segments(id) ON DELETE CASCADE,
+        idx        INTEGER NOT NULL,
+        start_ms   INTEGER NOT NULL,
+        end_ms     INTEGER NOT NULL,
+        word       TEXT NOT NULL,
+        prob       REAL NOT NULL,
+        PRIMARY KEY (segment_id, idx)
+    ) WITHOUT ROWID;
+
+    -- Accent-insensitive search: "transcripcion" finds "transcripción".
+    CREATE VIRTUAL TABLE transcript_fts USING fts5(
+        text, content = 'transcript_segments', content_rowid = 'id',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER transcript_fts_ai AFTER INSERT ON transcript_segments BEGIN
+        INSERT INTO transcript_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER transcript_fts_ad AFTER DELETE ON transcript_segments BEGIN
+        INSERT INTO transcript_fts(transcript_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER transcript_fts_au AFTER UPDATE ON transcript_segments BEGIN
+        INSERT INTO transcript_fts(transcript_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO transcript_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+
+    CREATE VIRTUAL TABLE notes_fts USING fts5(
+        text, content = 'notes', content_rowid = 'rowid',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO notes_fts(rowid, text) SELECT rowid, text FROM notes;
+    CREATE TRIGGER notes_fts_ai AFTER INSERT ON notes BEGIN
+        INSERT INTO notes_fts(rowid, text) VALUES (new.rowid, new.text);
+    END;
+    CREATE TRIGGER notes_fts_ad AFTER DELETE ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+    END;
+    CREATE TRIGGER notes_fts_au AFTER UPDATE ON notes BEGIN
+        INSERT INTO notes_fts(notes_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+        INSERT INTO notes_fts(rowid, text) VALUES (new.rowid, new.text);
+    END;
+    "#,
 ];
 
 /// Latest schema version this build understands.

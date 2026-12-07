@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, Context, Entity, EventEmitter, FontWeight, IntoElement, MouseButton, MouseDownEvent,
-    PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString, Subscription, Task,
-    Window, black, canvas, div, px, relative, white,
+    App, Bounds, Context, Entity, EventEmitter, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString,
+    Subscription, Task, Window, black, canvas, div, px, relative, white,
 };
 use inkora_core::{
     Brief, MediaRef, MediaTime, MediaTrack, Note, NoteId, NoteOrigin, Session, TrackKind,
@@ -23,6 +23,8 @@ use inkora_media::{Player, PlayerEvent, PlayerState};
 
 use crate::SharedStore;
 use crate::child_window::ChildWindow;
+use crate::jobs::{JobState, Jobs};
+use crate::transcript_panel::{TranscriptEvent, TranscriptPanel};
 
 /// How often the view reads the player's state.
 const POLL: Duration = Duration::from_millis(33);
@@ -33,6 +35,12 @@ pub enum SessionEvent {
     /// Something shown in the session list changed (notes, duration).
     Changed,
     Deleted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Notes,
+    Transcript,
 }
 
 enum MediaStatus {
@@ -61,6 +69,9 @@ pub struct SessionView {
     brief_open: bool,
     brief_status: Option<SharedString>,
     notes_scroll: ScrollHandle,
+    tab: Tab,
+    jobs: Entity<Jobs>,
+    transcript: Entity<TranscriptPanel>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     error: Option<SharedString>,
     _poll: Task<()>,
@@ -72,6 +83,7 @@ impl EventEmitter<SessionEvent> for SessionView {}
 impl SessionView {
     pub fn new(
         store: SharedStore,
+        jobs: Entity<Jobs>,
         session: Session,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -115,7 +127,16 @@ impl SessionView {
                 .default_value(brief.as_ref().map(|b| b.text.clone()).unwrap_or_default())
         });
 
-        let subscriptions = vec![cx.subscribe_in(
+        let transcript =
+            cx.new(|cx| TranscriptPanel::new(store.clone(), jobs.clone(), session.id, window, cx));
+        // Sessions already transcribed open on the transcript.
+        let tab = if transcript.read(cx).has_transcript() {
+            Tab::Transcript
+        } else {
+            Tab::Notes
+        };
+
+        let mut subscriptions = vec![cx.subscribe_in(
             &composer,
             window,
             |this, input, event: &InputEvent, window, cx| match event {
@@ -133,6 +154,15 @@ impl SessionView {
                 _ => {}
             },
         )];
+        subscriptions.push(cx.observe(&jobs, |_, _, cx| cx.notify()));
+        subscriptions.push(
+            cx.subscribe(
+                &transcript,
+                |this, _, event: &TranscriptEvent, cx| match event {
+                    TranscriptEvent::Seek(t) => this.seek(*t, cx),
+                },
+            ),
+        );
 
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -160,6 +190,9 @@ impl SessionView {
             brief_input,
             brief_status: None,
             notes_scroll: ScrollHandle::new(),
+            tab,
+            jobs: jobs.clone(),
+            transcript,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             error,
             _poll: poll,
@@ -241,6 +274,9 @@ impl SessionView {
         let state = player.state();
         if state != self.state {
             self.state = state;
+            let position = state.position;
+            self.transcript
+                .update(cx, |panel, cx| panel.set_position(position, cx));
             cx.notify();
         }
         // Without ffprobe the duration comes from the player.
@@ -271,6 +307,8 @@ impl SessionView {
         self.with_player(|p| p.seek(t));
         // Show the target right away; the poll catches up with the real position.
         self.state.position = t;
+        self.transcript
+            .update(cx, |panel, cx| panel.set_position(t, cx));
         cx.notify();
     }
 
@@ -416,6 +454,9 @@ impl SessionView {
             }
             this.update(cx, |this, cx| {
                 this.shutdown();
+                // Out of the queue first, so the worker does not write to a deleted session.
+                let id = this.session.id;
+                this.jobs.update(cx, |jobs, cx| jobs.forget(id, cx));
                 match this.store.borrow().delete_session(this.session.id) {
                     Ok(()) => cx.emit(SessionEvent::Deleted),
                     Err(e) => this.error = Some(format!("No se pudo eliminar: {e}").into()),
@@ -741,7 +782,6 @@ impl SessionView {
     }
 
     fn render_notes(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let brief = self.render_brief(cx);
         let theme = cx.theme();
         // The note the playhead is on (or just past) gets highlighted.
         let current = self
@@ -801,20 +841,8 @@ impl SessionView {
         };
 
         v_flex()
-            .w(px(340.))
-            .h_full()
-            .flex_none()
-            .border_l_1()
-            .border_color(theme.border)
-            .child(brief)
-            .child(
-                div()
-                    .px_3()
-                    .pt_2()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Notas ({})", self.notes.len())),
-            )
+            .flex_1()
+            .min_h_0()
             .child(
                 v_flex()
                     .id("notes")
@@ -856,6 +884,77 @@ impl SessionView {
     }
 }
 
+impl SessionView {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let tab = |id: &'static str, label: String, which: Tab, current: Tab| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .selected(which == current)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = which;
+                    cx.notify();
+                }))
+        };
+        // The tab shows the transcription's progress while on the notes.
+        let transcript_label = match self.jobs_badge(cx) {
+            Some(badge) => format!("Transcripción · {badge}"),
+            None => "Transcripción".into(),
+        };
+        h_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(tab(
+                "tab-notes",
+                format!("Notas ({})", self.notes.len()),
+                Tab::Notes,
+                self.tab,
+            ))
+            .child(tab(
+                "tab-transcript",
+                transcript_label,
+                Tab::Transcript,
+                self.tab,
+            ))
+    }
+
+    fn jobs_badge(&self, cx: &App) -> Option<String> {
+        match self.jobs.read(cx).state(self.session.id)? {
+            JobState::Queued => Some("en cola".into()),
+            JobState::Running { fraction, .. } => Some(format!("{:.0} %", fraction * 100.0)),
+            _ => None,
+        }
+    }
+
+    fn render_side(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let brief = self.render_brief(cx);
+        let tabs = self.render_tabs(cx);
+        let content = match self.tab {
+            Tab::Notes => self.render_notes(cx).into_any_element(),
+            Tab::Transcript => div()
+                .flex_1()
+                .min_h_0()
+                .child(self.transcript.clone())
+                .into_any_element(),
+        };
+        let theme = cx.theme();
+        v_flex()
+            .w(px(380.))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(brief)
+            .child(tabs)
+            .child(content)
+    }
+}
+
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
@@ -869,6 +968,6 @@ impl Render for SessionView {
                     .child(self.render_video(cx))
                     .child(self.render_controls(cx)),
             )
-            .child(self.render_notes(cx))
+            .child(self.render_side(cx))
     }
 }

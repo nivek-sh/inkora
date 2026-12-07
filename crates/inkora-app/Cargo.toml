@@ -10,15 +10,29 @@ publish.workspace = true
 name = "inkora"
 path = "src/main.rs"
 
+[features]
+# Whisper on the GPU. Needs the CUDA toolkit (or the Vulkan SDK) to build.
+cuda = ["inkora-pipeline/cuda"]
+vulkan = ["inkora-pipeline/vulkan"]
+
 [dependencies]
 inkora-core.workspace = true
 inkora-store.workspace = true
 inkora-media.workspace = true
+inkora-pipeline.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 raw-window-handle.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

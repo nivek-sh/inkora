@@ -3,10 +3,14 @@
 
 mod child_window;
 mod import;
+mod jobs;
 mod session_view;
+mod transcript_panel;
+mod win;
 mod workspace;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme;
@@ -17,10 +21,11 @@ use tracing_subscriber::EnvFilter;
 /// The database lives on the UI thread; views share it.
 pub type SharedStore = Rc<RefCell<Store>>;
 
-fn open_store() -> Result<Store, String> {
+fn open_store() -> Result<(PathBuf, Store), String> {
     let root = Store::default_root().map_err(|e| e.to_string())?;
     tracing::info!("data folder: {}", root.display());
-    Store::open(&root).map_err(|e| format!("{e} ({})", root.display()))
+    let store = Store::open(&root).map_err(|e| format!("{e} ({})", root.display()))?;
+    Ok((root, store))
 }
 
 /// Shown instead of the workspace when the database cannot be opened.
@@ -42,7 +47,9 @@ impl Render for FatalError {
 
 fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,whisper_rs=warn".into()),
+        )
         .init();
 
     let store = open_store();
@@ -59,11 +66,13 @@ fn main() {
                 ..Default::default()
             };
             let result = match store {
-                Ok(store) => {
+                Ok((root, store)) => {
+                    // Background work lives as long as the app, not a window or a session.
+                    let jobs = cx.new(|cx| jobs::Jobs::new(root, &store, cx));
                     let store = Rc::new(RefCell::new(store));
                     gpui_kit::open_window(options, cx, |window, cx| {
                         window.set_window_title("Inkora");
-                        cx.new(|cx| workspace::Workspace::new(store, import, window, cx))
+                        cx.new(|cx| workspace::Workspace::new(store, jobs, import, window, cx))
                     })
                     .map(|_| ())
                 }

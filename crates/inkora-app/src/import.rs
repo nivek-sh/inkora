@@ -5,20 +5,28 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Disableable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, FontWeight, IntoElement, Render, SharedString, Task, Window,
     div, px,
 };
-use inkora_core::{MediaInfo, MediaRef, Session, SessionId, SessionSource, TrackKind};
+use inkora_core::{
+    MediaInfo, MediaRef, Session, SessionId, SessionSource, TrackKind, TranscribeOptions,
+};
 use inkora_media::{FileFingerprint, ProbeError};
 
 use crate::SharedStore;
+use crate::transcript_panel::LANGUAGES;
 
 pub enum ImportEvent {
-    Imported(SessionId),
+    /// `transcribe`: queue the transcription with these options.
+    Imported {
+        id: SessionId,
+        transcribe: Option<TranscribeOptions>,
+    },
     Cancelled,
 }
 
@@ -36,6 +44,9 @@ pub struct ImportForm {
     title: Entity<InputState>,
     brief: Entity<TextareaState>,
     analysis: Analysis,
+    /// Transcribe right after importing, in the background.
+    transcribe: bool,
+    language: Option<String>,
     error: Option<SharedString>,
     _analysis_task: Task<()>,
 }
@@ -85,6 +96,8 @@ impl ImportForm {
             title,
             brief,
             analysis: Analysis::Running,
+            transcribe: true,
+            language: Some("es".into()),
             error: None,
             _analysis_task: analysis_task,
         }
@@ -128,7 +141,12 @@ impl ImportForm {
             .borrow_mut()
             .create_session(&session, tracks, Some(&brief));
         match result {
-            Ok(_) => cx.emit(ImportEvent::Imported(session.id)),
+            Ok(_) => cx.emit(ImportEvent::Imported {
+                id: session.id,
+                transcribe: self.transcribe.then(|| TranscribeOptions {
+                    language: self.language.clone(),
+                }),
+            }),
             Err(e) => {
                 self.error = Some(format!("No se pudo guardar la sesión: {e}").into());
                 cx.notify();
@@ -252,6 +270,46 @@ impl Render for ImportForm {
                                 "Ej.: «Se muestra un documento Word que me interesa literal, sin \
                                  resúmenes; recréalo a partir del video». Se usan al generar \
                                  resultados (fase 3) y se pueden cambiar desde la sesión.",
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("transcribe")
+                                    .label("Transcribir al importar")
+                                    .checked(self.transcribe)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.transcribe = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.transcribe, |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(div().mr_1().text_sm().child("Idioma del audio:"))
+                                        .children(LANGUAGES.iter().enumerate().map(
+                                            |(i, (label, code))| {
+                                                let code = code.map(str::to_string);
+                                                Button::new(("lang", i))
+                                                    .small()
+                                                    .ghost()
+                                                    .label(*label)
+                                                    .selected(self.language == code)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.language = code.clone();
+                                                        cx.notify();
+                                                    }))
+                                            },
+                                        )),
+                                )
+                            })
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "Se hace en segundo plano y en este equipo: puedes seguir \
+                                 tomando notas, abrir otra sesión o minimizar Inkora. No hace \
+                                 falta reproducir el video ni escuchar el audio.",
                             )),
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).child(

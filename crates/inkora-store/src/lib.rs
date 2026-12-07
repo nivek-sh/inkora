@@ -9,7 +9,10 @@
 //! The store is synchronous and owned by the UI thread: the writes it does
 //! (a note, a title) take well under a millisecond with WAL enabled.
 
+mod jobs;
 mod migrations;
+mod search;
+mod transcript;
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
 pub use migrations::SCHEMA_VERSION;
+pub use search::{MATCH_END, MATCH_START, SearchHit, SearchSource};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -81,6 +85,8 @@ impl Store {
     fn init(mut conn: Connection, root: Option<PathBuf>) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // The pipeline writes from its own connection while the UI reads.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrations::migrate(&mut conn)?;
         Ok(Self { conn, root })
     }

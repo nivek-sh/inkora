@@ -31,7 +31,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, ProbeError> {
         "-show_streams",
     ])
     .arg(path);
-    hide_console(&mut cmd);
+    crate::process::hidden(&mut cmd);
     let out = cmd.output()?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -48,18 +48,6 @@ pub fn probe(path: &Path) -> Result<MediaInfo, ProbeError> {
         ));
     }
     Ok(info)
-}
-
-/// Keeps the GUI app from flashing a console window for each subprocess.
-fn hide_console(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = cmd;
 }
 
 #[derive(Deserialize)]

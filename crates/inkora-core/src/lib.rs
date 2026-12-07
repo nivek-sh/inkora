@@ -6,15 +6,19 @@
 //! together when results are regenerated with another model.
 
 mod brief;
+mod job;
 mod media;
 mod note;
 mod recording_clock;
 mod session;
 mod time;
+mod transcript;
 
 pub use brief::{Brief, BriefId, normalize_brief_text};
+pub use job::{Job, JobStage, JobStatus, TranscribeOptions};
 pub use media::{MediaInfo, MediaTrack, TrackKind};
 pub use note::{Note, NoteId, NoteKind, NoteOrigin, insert_sorted};
 pub use recording_clock::RecordingClock;
 pub use session::{MediaRef, Session, SessionId, SessionSource, Timestamp};
 pub use time::{MediaTime, ParseMediaTimeError};
+pub use transcript::{TranscriptSegment, Word, segment_at};

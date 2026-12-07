@@ -1,0 +1,28 @@
+[package]
+name = "inkora-pipeline"
+description = "Inkora background jobs: a resumable queue that processes sessions off the UI thread."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+cuda = ["inkora-transcribe/cuda"]
+vulkan = ["inkora-transcribe/vulkan"]
+
+[dependencies]
+inkora-core.workspace = true
+inkora-store.workspace = true
+inkora-media.workspace = true
+inkora-transcribe.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
