@@ -393,41 +393,6 @@ pub fn time_chip(
         .on_click(on_click)
 }
 
-/// A pickable value among many (a model): filled with the accent when chosen.
-pub fn choice_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .flex_none()
-        .gap_1()
-        .items_center()
-        .px_2p5()
-        .h(px(26.))
-        .rounded_md()
-        .border_1()
-        .text_sm()
-        .cursor_pointer()
-        .when(selected, |d| {
-            d.bg(accent())
-                .border_color(accent())
-                .text_color(surface())
-                .font_weight(FontWeight::MEDIUM)
-                .child(Icon::new(IconName::Check).xsmall().text_color(surface()))
-        })
-        .when(!selected, |d| {
-            d.bg(surface())
-                .border_color(line())
-                .text_color(text())
-                .hover(|s| s.border_color(accent()).text_color(accent_strong()))
-        })
-        .child(label.into())
-        .on_click(on_click)
-}
-
 /// A round step number, as in a guide.
 pub fn step_number(n: usize) -> Div {
     div()

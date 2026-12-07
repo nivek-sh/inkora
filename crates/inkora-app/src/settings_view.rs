@@ -4,6 +4,7 @@
 //! effort, API keys, a connection test), plus local-only mode and the OCR
 //! language.
 
+mod models;
 mod tasks;
 
 use std::sync::atomic::AtomicBool;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -26,8 +28,25 @@ use crate::SharedStore;
 use crate::jobs::Jobs;
 use crate::ui::{self, Tone};
 
-/// Most models listed under a provider.
-const MAX_MODELS: usize = 40;
+/// An entry of a selector: a provider or a model. An empty id is "the
+/// default one".
+#[derive(Clone)]
+struct Choice {
+    label: SharedString,
+    id: String,
+}
+
+impl SearchableListItem for Choice {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &String {
+        &self.id
+    }
+}
 
 pub enum SettingsEvent {
     Close,
@@ -36,14 +55,12 @@ pub enum SettingsEvent {
 /// UI state of one provider.
 struct Card {
     id: String,
-    model: Entity<InputState>,
+    picker: models::ModelPicker,
     base_url: Entity<InputState>,
     api_key: Entity<InputState>,
     has_key: bool,
     detected: Option<CliStatus>,
     detecting: bool,
-    models: Option<Result<Vec<ModelInfo>, String>>,
-    loading_models: bool,
     test: Option<Result<String, String>>,
     testing: bool,
 }
@@ -118,11 +135,15 @@ impl SettingsView {
         let mut subscriptions = Vec::new();
         let mut cards = Vec::new();
         for p in &settings.providers {
-            let model = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(model_placeholder(p.kind))
-                    .default_value(p.model.clone().unwrap_or_default())
-            });
+            let picker = models::ModelPicker::new(
+                models::Target::Provider(p.id.clone()),
+                p.model.clone(),
+                model_placeholder(p.kind),
+                window,
+                cx,
+                &mut subscriptions,
+            );
+            let model = picker.input.clone();
             let base_url = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(url_placeholder(p.kind).unwrap_or_default())
@@ -157,14 +178,12 @@ impl SettingsView {
             ));
             cards.push(Card {
                 id: p.id.clone(),
-                model,
+                picker,
                 base_url,
                 api_key,
                 has_key: takes_key(p.kind) && inkora_ai::secrets::has_api_key(&p.id),
                 detected: None,
                 detecting: false,
-                models: None,
-                loading_models: false,
                 test: None,
                 testing: false,
             });
@@ -200,6 +219,8 @@ impl SettingsView {
         for id in ids {
             view.detect(&id, cx);
         }
+        view.refresh_pickers(window, cx);
+        view.load_catalogs(window, cx);
         view
     }
 
@@ -262,6 +283,8 @@ impl SettingsView {
                     card.test = None;
                 }
                 self.changed = true;
+                // The list may need the key.
+                self.load_catalog(id, window, cx);
             }
             Err(e) => self.error = Some(format!("No se pudo guardar la clave: {e}").into()),
         }
@@ -293,44 +316,6 @@ impl SettingsView {
         })
         .detach();
         cx.notify();
-    }
-
-    fn load_models(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(config) = self.config(id) else {
-            return;
-        };
-        if let Some(card) = self.card_mut(id) {
-            card.loading_models = true;
-        }
-        let id = id.to_string();
-        cx.spawn(async move |this, cx| {
-            let models = cx
-                .background_spawn(async move {
-                    inkora_ai::provider(config)
-                        .models()
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(card) = this.card_mut(&id) {
-                    card.loading_models = false;
-                    card.models = Some(models);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn pick_model(&mut self, id: &str, model: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(card) = self.cards.iter().find(|c| c.id == id) {
-            let input = card.model.clone();
-            // `set_value` emits no Change event: save here.
-            input.update(cx, |i, cx| i.set_value(model.clone(), window, cx));
-            self.set_field(id, Field::Model, model, cx);
-        }
     }
 
     /// One short question to the provider, off the UI thread.
@@ -643,63 +628,14 @@ impl SettingsView {
                 ));
             }
 
-            // Model, with the provider's list when it has one.
-            let id2 = id.clone();
-            let mut model = v_flex().gap_2().child(ui::field(
+            // Model, from the provider's list.
+            body = body.child(ui::field(
                 "Modelo predeterminado",
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&card.model).small()))
-                    .child(
-                        Button::new("models")
-                            .small()
-                            .outline()
-                            .label(if card.loading_models {
-                                "Cargando…"
-                            } else {
-                                "Ver modelos"
-                            })
-                            .disabled(card.loading_models)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.load_models(&id2, cx)),
-                            ),
-                    ),
+                self.render_picker(&card.picker, &config, ("provider-models", index), cx),
                 Some(
                     "Lo usan las tareas que no eligen otro modelo en «Qué modelo hace qué».".into(),
                 ),
             ));
-            match &card.models {
-                Some(Ok(models)) if models.is_empty() => {
-                    model = model.child(ui::help(
-                        "Este proveedor no ofrece una lista: escribe el nombre del modelo.",
-                    ));
-                }
-                Some(Ok(models)) => {
-                    let current = config.model.clone();
-                    model = model.child(h_flex().flex_wrap().gap_1p5().children(
-                        models.iter().take(MAX_MODELS).enumerate().map(|(i, m)| {
-                            let id = id.clone();
-                            let value = m.id.clone();
-                            ui::choice_chip(
-                                ("model", i),
-                                model_label(m),
-                                current.as_deref() == Some(m.id.as_str()),
-                                cx.listener(move |this, _, window, cx| {
-                                    this.pick_model(&id, value.clone(), window, cx)
-                                }),
-                            )
-                        }),
-                    ));
-                }
-                Some(Err(e)) => {
-                    model = model.child(ui::callout(
-                        Tone::Danger,
-                        format!("No se pudo leer la lista: {e}"),
-                    ));
-                }
-                None => {}
-            }
-            body = body.child(model);
 
             let levels = efforts(kind);
             if !levels.is_empty() {

@@ -151,9 +151,56 @@ impl Provider for Codex {
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>> {
-        // `codex exec` has no model listing; the settings accept any id.
-        Ok(Vec::new())
+        // `codex exec` lists nothing, but every Codex client keeps the
+        // catalog of the signed-in account in `models_cache.json` (T3 Code
+        // reads it too). No file yet: the settings accept any id.
+        let Some(path) = codex_home().map(|h| h.join("models_cache.json")) else {
+            return Ok(Vec::new());
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_models_cache(&text))
     }
+}
+
+/// `CODEX_HOME`, or `~/.codex`.
+fn codex_home() -> Option<std::path::PathBuf> {
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
+        return Some(home.into());
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".codex"))
+}
+
+/// The models Codex shows in its picker, in its order.
+fn parse_models_cache(text: &str) -> Vec<ModelInfo> {
+    let Ok(cache) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut models: Vec<(i64, ModelInfo)> = cache["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"].as_str().is_none_or(|v| v == "list"))
+        .filter_map(|m| {
+            let id = m["slug"].as_str()?;
+            let vision = m["input_modalities"]
+                .as_array()
+                .map(|i| i.iter().any(|x| x == "image"));
+            Some((
+                m["priority"].as_i64().unwrap_or(i64::MAX),
+                ModelInfo {
+                    id: id.to_owned(),
+                    name: m["display_name"].as_str().unwrap_or(id).to_owned(),
+                    vision,
+                },
+            ))
+        })
+        .collect();
+    models.sort_by_key(|(priority, _)| *priority);
+    models.into_iter().map(|(_, m)| m).collect()
 }
 
 fn classify(message: &str) -> AiError {
@@ -168,5 +215,27 @@ fn classify(message: &str) -> AiError {
         ))
     } else {
         AiError::Provider(format!("Codex: {message}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_listed_models_of_the_cache() {
+        let text = r#"{"models": [
+            {"slug": "b", "display_name": "B", "priority": 2, "visibility": "list",
+             "input_modalities": ["text"]},
+            {"slug": "hidden", "display_name": "H", "priority": 0, "visibility": "hide"},
+            {"slug": "a", "display_name": "A", "priority": 1, "visibility": "list",
+             "input_modalities": ["text", "image"]}
+        ]}"#;
+        let models = parse_models_cache(text);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(models[0].vision, Some(true));
+        assert_eq!(models[1].vision, Some(false));
+        assert!(parse_models_cache("no json").is_empty());
     }
 }

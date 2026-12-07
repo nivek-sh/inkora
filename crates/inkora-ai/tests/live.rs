@@ -111,3 +111,29 @@ fn antigravity_reads_an_image() {
         std::env::var("INKORA_AGY_MODEL").ok(),
     );
 }
+
+/// Lists the models of each program: no quota spent, but it starts them.
+#[test]
+#[ignore = "arranca los programas instalados"]
+fn every_program_lists_its_models() {
+    for kind in [
+        ProviderKind::ClaudeCode,
+        ProviderKind::Codex,
+        ProviderKind::OpenCode,
+        ProviderKind::Antigravity,
+    ] {
+        let started = std::time::Instant::now();
+        let models = provider(ProviderConfig::new(kind)).models();
+        match &models {
+            Ok(m) => println!(
+                "{}: {} modelos en {:.1} s, p. ej. {:?}",
+                kind.label(),
+                m.len(),
+                started.elapsed().as_secs_f32(),
+                m.iter().take(3).map(|m| &m.id).collect::<Vec<_>>()
+            ),
+            Err(e) => println!("{}: {e}", kind.label()),
+        }
+        assert!(models.is_ok_and(|m| !m.is_empty()), "{}", kind.label());
+    }
+}

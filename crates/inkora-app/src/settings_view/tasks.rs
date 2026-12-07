@@ -2,10 +2,9 @@
 //! analysis. Tasks without a choice of their own use the default provider.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable, IconName, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{IconName, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window, div,
@@ -13,37 +12,17 @@ use gpui_kit::{
 };
 
 use crate::ui::{self, Tone};
-use inkora_ai::{AiSettings, AiTask, ModelInfo, ProviderConfig, ProviderKind, TaskChoice};
+use inkora_ai::{AiSettings, AiTask, ProviderConfig, ProviderKind, TaskChoice};
 
-use super::{MAX_MODELS, SettingsView, efforts, model_label};
-
-/// A provider in a selector. An empty id is "the default provider".
-#[derive(Clone)]
-pub(super) struct Choice {
-    label: SharedString,
-    id: String,
-}
-
-impl SearchableListItem for Choice {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &String {
-        &self.id
-    }
-}
+use super::models::{ModelPicker, Target};
+use super::{Choice, SettingsView, efforts};
 
 type ProviderSelect = Entity<SelectState<SearchableVec<Choice>>>;
 
 pub(super) struct TaskRow {
     task: AiTask,
     provider: ProviderSelect,
-    model: Entity<InputState>,
-    models: Option<Result<Vec<ModelInfo>, String>>,
-    loading: bool,
+    picker: ModelPicker,
 }
 
 pub(super) struct TaskPage {
@@ -84,12 +63,13 @@ impl TaskPage {
         subscriptions.push(cx.subscribe_in(
             &default,
             window,
-            |this, _, event: &SelectEvent<SearchableVec<Choice>>, _, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<Choice>>, window, cx| {
                 let SelectEvent::Confirm(Some(id)) = event else {
                     return;
                 };
                 this.settings.text = Some(id.clone());
                 this.save(cx);
+                this.refresh_pickers(window, cx);
             },
         ));
 
@@ -112,18 +92,16 @@ impl TaskPage {
                         this.set_task_provider(task, id, window, cx);
                     },
                 ));
-                let model = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("El del proveedor")
-                        .default_value(
-                            settings
-                                .choice(task)
-                                .and_then(|c| c.model.clone())
-                                .unwrap_or_default(),
-                        )
-                });
+                let picker = ModelPicker::new(
+                    Target::Task(task),
+                    settings.choice(task).and_then(|c| c.model.clone()),
+                    "Nombre exacto del modelo",
+                    window,
+                    cx,
+                    subscriptions,
+                );
                 subscriptions.push(cx.subscribe_in(
-                    &model,
+                    &picker.input,
                     window,
                     move |this, input, event: &InputEvent, window, cx| {
                         if matches!(event, InputEvent::Change) {
@@ -135,9 +113,7 @@ impl TaskPage {
                 TaskRow {
                     task,
                     provider,
-                    model,
-                    models: None,
-                    loading: false,
+                    picker,
                 }
             })
             .collect();
@@ -147,11 +123,15 @@ impl TaskPage {
     fn row_mut(&mut self, task: AiTask) -> Option<&mut TaskRow> {
         self.rows.iter_mut().find(|r| r.task == task)
     }
+
+    pub(super) fn picker_mut(&mut self, task: AiTask) -> Option<&mut ModelPicker> {
+        self.row_mut(task).map(|r| &mut r.picker)
+    }
 }
 
 impl SettingsView {
     /// The provider id doing `task`: its own choice or the default.
-    fn task_provider_id(&self, task: AiTask) -> Option<String> {
+    pub(super) fn task_provider_id(&self, task: AiTask) -> Option<String> {
         self.settings
             .choice(task)
             .map(|c| c.provider.clone())
@@ -211,16 +191,15 @@ impl SettingsView {
         }
         // Another provider: its models are not the old one's.
         if self.task_provider_id(task) != before
-            && let Some(row) = self.tasks.row_mut(task)
+            && let Some(picker) = self.tasks.picker_mut(task)
         {
-            row.models = None;
-            let input = row.model.clone();
-            input.update(cx, |i, cx| i.set_value("", window, cx));
+            picker.typing = false;
         }
         self.save(cx);
+        self.refresh_pickers(window, cx);
     }
 
-    fn set_task_model(
+    pub(super) fn set_task_model(
         &mut self,
         task: AiTask,
         value: String,
@@ -269,45 +248,17 @@ impl SettingsView {
         self.save(cx);
     }
 
-    fn load_task_models(&mut self, task: AiTask, cx: &mut Context<Self>) {
-        let Some(config) = self.settings.for_task(task) else {
-            return;
-        };
-        if let Some(row) = self.tasks.row_mut(task) {
-            row.loading = true;
-        }
-        cx.spawn(async move |this, cx| {
-            let models = cx
-                .background_spawn(async move {
-                    inkora_ai::provider(config)
-                        .models()
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(row) = this.tasks.row_mut(task) {
-                    row.loading = false;
-                    row.models = Some(models);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
     /// Every task back on the default provider and its settings.
     fn reset_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.tasks.clear();
         for row in &mut self.tasks.rows {
-            row.models = None;
+            row.picker.typing = false;
             row.provider.update(cx, |s, cx| {
                 s.set_selected_index(Some(IndexPath::new(0)), window, cx)
             });
-            row.model.update(cx, |i, cx| i.set_value("", window, cx));
         }
         self.save(cx);
+        self.refresh_pickers(window, cx);
     }
 
     /// Makes `id` the default, also in the selector.
@@ -318,6 +269,7 @@ impl SettingsView {
             .default
             .update(cx, |s, cx| s.set_selected_value(&id, window, cx));
         self.save(cx);
+        self.refresh_pickers(window, cx);
     }
 
     /// How many tasks chose `id` explicitly.
@@ -417,38 +369,11 @@ impl SettingsView {
                 .into_any_element();
         };
 
-        // Model of this task; empty keeps the provider's.
-        let model_hint = match &provider.model {
-            Some(m) => format!("Vacío: usa {m}, el de {}.", provider.name),
-            None => format!("Vacío: usa el modelo predeterminado de {}.", provider.name),
-        };
         let model_field = ui::field(
             "Modelo",
-            h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&row.model).small()),
-                )
-                .child(
-                    Button::new(("task-models", index))
-                        .small()
-                        .outline()
-                        .label(if row.loading {
-                            "Cargando…"
-                        } else {
-                            "Ver modelos"
-                        })
-                        .disabled(row.loading)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.load_task_models(task, cx)),
-                        ),
-                ),
-            Some(model_hint),
-        )
-        .flex_1();
+            self.render_picker(&row.picker, &provider, ("task-models", index), cx),
+            None,
+        );
 
         let levels = efforts(provider.kind);
         let effort_field = (!levels.is_empty()).then(|| {
@@ -486,53 +411,6 @@ impl SettingsView {
                     .child(div().flex_1().min_w_0().child(model_field)),
             )
             .children(effort_field);
-
-        match &row.models {
-            Some(Ok(models)) if models.is_empty() => {
-                card = card.child(ui::help(
-                    "Este proveedor no ofrece una lista: escribe el nombre del modelo.",
-                ));
-            }
-            Some(Ok(models)) => {
-                let current = own.as_ref().and_then(|c| c.model.clone());
-                card = card.child(
-                    v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(ui::canvas())
-                        .child(ui::label(format!(
-                            "Modelos de {}: pulsa uno para elegirlo",
-                            provider.name
-                        )))
-                        .child(h_flex().flex_wrap().gap_1p5().children(
-                            models.iter().take(MAX_MODELS).enumerate().map(|(i, m)| {
-                                let model = m.id.clone();
-                                let input = row.model.clone();
-                                ui::choice_chip(
-                                    ("task-model", index * 100 + i),
-                                    model_label(m),
-                                    current.as_deref() == Some(m.id.as_str()),
-                                    cx.listener(move |this, _, window, cx| {
-                                        // `set_value` emits no Change event: save here.
-                                        input.update(cx, |i, cx| {
-                                            i.set_value(model.clone(), window, cx)
-                                        });
-                                        this.set_task_model(task, model.clone(), window, cx);
-                                    }),
-                                )
-                            }),
-                        )),
-                );
-            }
-            Some(Err(e)) => {
-                card = card.child(ui::callout(
-                    Tone::Danger,
-                    format!("No se pudo leer la lista: {e}"),
-                ));
-            }
-            None => {}
-        }
 
         if task == AiTask::Vision
             && provider.kind == ProviderKind::OpenAiCompatible

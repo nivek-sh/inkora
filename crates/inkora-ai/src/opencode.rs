@@ -414,13 +414,29 @@ impl Provider for OpenCode {
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>> {
-        let resp = self.call(
-            Method::Get,
-            "/api/model",
-            None,
-            &AtomicBool::new(false),
-            Duration::from_secs(30),
-        )?;
+        // A server just started fills its catalog in a few seconds and
+        // answers an empty list meanwhile; T3 Code retries it too.
+        let mut resp = None;
+        for attempt in 0..10 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            let r = self.call(
+                Method::Get,
+                "/api/model",
+                None,
+                &AtomicBool::new(false),
+                Duration::from_secs(30),
+            )?;
+            let empty = r.body["data"].as_array().is_none_or(Vec::is_empty);
+            resp = Some(r);
+            if !empty {
+                break;
+            }
+        }
+        let Some(resp) = resp else {
+            return Ok(Vec::new());
+        };
         Ok(resp.body["data"]
             .as_array()
             .into_iter()
@@ -438,7 +454,12 @@ impl Provider for OpenCode {
                     vision,
                 })
             })
-            .collect())
+            .collect::<Vec<_>>())
+        .map(|mut models| {
+            // Grouped by provider, as `opencode models` lists them.
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            models
+        })
     }
 }
 
