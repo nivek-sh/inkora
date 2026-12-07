@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use inkora_ai::{AiTask, ModelInfo, ProviderConfig, ProviderKind};
 
-use super::{Choice, Field, SettingsView, model_label};
+use super::{Choice, Field, SettingsView};
 use crate::ui::{self, Tone};
 
 /// The "Otro" entry; no model id starts with a control character.
@@ -157,8 +157,14 @@ impl SettingsView {
             id: String::new(),
         }];
         if let Some(Catalog::Ready(models)) = self.catalog(&provider.id, cx) {
+            // Marked only when some models of the list cannot see images.
+            let mixed = models.iter().any(|m| m.vision != Some(true));
             items.extend(models.iter().take(MAX_MODELS).map(|m| Choice {
-                label: model_label(m).into(),
+                label: if mixed && m.vision == Some(true) {
+                    format!("{} · ve imágenes", m.name).into()
+                } else {
+                    m.name.clone().into()
+                },
                 id: m.id.clone(),
             }));
         }

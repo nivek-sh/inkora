@@ -22,7 +22,7 @@ use gpui_kit::{
     SharedString, Subscription, Window, div, point, px,
 };
 use inkora_ai::detect::CliStatus;
-use inkora_ai::{AiSettings, ModelInfo, ProviderConfig, ProviderKind, Request};
+use inkora_ai::{AiSettings, ProviderConfig, ProviderKind, Request};
 
 use crate::SharedStore;
 use crate::jobs::Jobs;
@@ -752,14 +752,6 @@ impl SettingsView {
             .child(header)
             .when(open, |el| el.child(body))
             .into_any_element()
-    }
-}
-
-/// "Sonnet (el más reciente) · ve imágenes".
-pub(super) fn model_label(m: &ModelInfo) -> String {
-    match m.vision {
-        Some(true) => format!("{} · ve imágenes", m.name),
-        _ => m.name.clone(),
     }
 }
 

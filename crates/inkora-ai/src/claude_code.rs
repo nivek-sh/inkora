@@ -226,25 +226,159 @@ impl Provider for ClaudeCode {
     }
 
     fn models(&self) -> Result<Vec<ModelInfo>> {
-        // Claude Code takes aliases that follow the latest model of each tier.
-        Ok([
-            ("sonnet", "Sonnet (el más reciente)"),
-            ("opus", "Opus (el más reciente)"),
-            ("haiku", "Haiku (el más reciente)"),
-        ]
-        .into_iter()
-        .map(|(id, name)| ModelInfo {
-            id: id.into(),
-            name: name.into(),
-            vision: Some(true),
-        })
-        .collect())
+        // Claude Code tells its models when it starts (what the Agent SDK's
+        // `supportedModels()` reads, and T3 Code with it): `initialize`
+        // alone, without a message, so no quota is spent.
+        let program = find_program("claude", self.config.binary.as_deref())
+            .ok_or_else(|| AiError::NotInstalled("Claude Code".into()))?;
+        let dir = std::env::temp_dir().join("inkora-modelos");
+        std::fs::create_dir_all(&dir).map_err(|e| AiError::Provider(e.to_string()))?;
+        let mut cmd = process::command(&program);
+        cmd.current_dir(&dir).args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+        ]);
+        let line = json!({
+            "type": "control_request",
+            "request_id": "inkora-models",
+            "request": {"subtype": "initialize"}
+        });
+        let out = process::run(
+            cmd,
+            Some(
+                format!(
+                    "{line}
+"
+                )
+                .into_bytes(),
+            ),
+            std::time::Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )?;
+        let models = parse_initialize(&out.stdout);
+        if models.is_empty() {
+            // An older Claude Code: the aliases always work.
+            return Ok(["opus", "sonnet", "haiku"]
+                .into_iter()
+                .map(|id| ModelInfo {
+                    id: id.into(),
+                    name: format!("{} más reciente", capitalized(id)),
+                    vision: Some(true),
+                })
+                .collect());
+        }
+        Ok(models)
     }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// The models of Claude Code's `initialize` answer: each exact model
+/// first, then the aliases that follow the newest of a family.
+fn parse_initialize(stdout: &str) -> Vec<ModelInfo> {
+    let Some(list) = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "control_response")
+        .and_then(|v| {
+            let r = &v["response"];
+            r["response"]["models"]
+                .as_array()
+                .or_else(|| r["models"].as_array())
+                .cloned()
+        })
+    else {
+        return Vec::new();
+    };
+    let mut exact: Vec<ModelInfo> = Vec::new();
+    let mut latest: Vec<ModelInfo> = Vec::new();
+    for m in &list {
+        let Some(value) = m["value"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        // `default` points at Claude Code's own default, not a model.
+        if value == "default" {
+            continue;
+        }
+        let resolved = m["resolvedModel"].as_str().unwrap_or(value);
+        let name = m["displayName"].as_str().unwrap_or(resolved).trim();
+        if !exact.iter().any(|e| e.id == resolved) {
+            exact.push(ModelInfo {
+                id: resolved.to_owned(),
+                name: name.to_owned(),
+                vision: Some(true),
+            });
+        }
+        if value != resolved {
+            latest.push(ModelInfo {
+                id: value.to_owned(),
+                name: format!("{} más reciente (hoy {name})", capitalized(value)),
+                vision: Some(true),
+            });
+        }
+    }
+    exact.extend(latest);
+    exact
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_exact_models_then_the_newest_of_each_family() {
+        // As answered by Claude Code 2.1.337, trimmed.
+        let stdout = [
+            json!({"type": "system", "subtype": "init"}),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "inkora-models", "response": {"models": [
+                {"value": "default", "resolvedModel": "claude-opus-5-5",
+                 "displayName": "Default (recommended)"},
+                {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"},
+                {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5",
+                 "displayName": "Sonnet 5.5"},
+                {"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8",
+                 "displayName": "Opus 4.8", "overflow": true}
+            ]}}}),
+        ]
+        .map(|v| v.to_string())
+        .join(
+            "
+",
+        );
+        let models = parse_initialize(&stdout);
+        let got: Vec<(&str, &str)> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("claude-opus-5-5", "Opus 5.5"),
+                ("claude-sonnet-5-5", "Sonnet 5.5"),
+                ("claude-opus-4-8", "Opus 4.8"),
+                ("opus", "Opus más reciente (hoy Opus 5.5)"),
+                ("sonnet", "Sonnet más reciente (hoy Sonnet 5.5)"),
+            ]
+        );
+        assert!(parse_initialize("nada").is_empty());
+    }
 
     #[test]
     fn the_main_model_is_not_the_side_call() {
